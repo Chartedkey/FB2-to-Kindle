@@ -230,7 +230,8 @@ class ComicsIndex:
                         and comics_locations.overlaps(location.volume_path, other_volume))
                     or (other_identity and other_identity == location.identity)):
                 raise SourceError(f"Папка уже подключена или перекрывается с источником «{row['name']}».")
-            if not other_identity:
+            # An inactive unbound source reserves its known paths but cannot overlap in use.
+            if row["active"] and not other_identity:
                 raise SourceError(f"Не удалось исключить пересечение с источником «{row['name']}».")
 
     def add(self, folder: str, cancelled: Event) -> Snapshot | None:
@@ -255,16 +256,24 @@ class ComicsIndex:
         return self.read(source_id)
 
     def set_active(self, source_id: str, active: bool, cancelled: Event) -> Snapshot:
-        unbound = self._unbound_paths(source_id, active_only=True) if active else {}
+        if cancelled.is_set():
+            return self.read(source_id)
+        if active:
+            source = self.read(source_id).source
+            if not source.identity_key:
+                raise SourceError("Сначала подтвердите носитель источника.")
+            unbound = self._unbound_paths(source_id, active_only=True)
+            location, state = self._probe(source.root)
+            verification = self._matches(source, location, state)
+            if verification == "mismatch":
+                raise SourceError("Обнаружен другой носитель. Включение источника отклонено.")
+            if verification != "verified":
+                raise SourceError("Не удалось подтвердить носитель перед включением источника.")
         with self._connection(write=True) as db:
-            if active:
-                row = db.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
-                # The saved binding permits overlap checks while the disk is offline.
-                location = Location(row["resolved_key"], row["volume_path"], row["identity_key"])
-                if not location.identity:
-                    raise SourceError("Сначала подтвердите носитель источника.")
-                self._check_overlap(db, source_id, row["root"], location, unbound, active_only=True)
             if not cancelled.is_set():
+                if active:
+                    # Check the current active set under the lock after probing the disk.
+                    self._check_overlap(db, source_id, source.root, location, unbound, active_only=True)
                 db.execute("UPDATE sources SET active=?, generation=generation+1 WHERE id=? AND active<>?",
                            (active, source_id, active))
         return self.read(source_id)

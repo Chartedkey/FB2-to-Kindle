@@ -572,12 +572,7 @@ def test_replacing_initial_load_during_database_creation(indexed, monkeypatch, t
     assert index.read_all() == [selected]
 
 
-@pytest.mark.parametrize("version, backup_fails", [(1, False), (2, False), (2, True)])
-def test_migration_backs_up_before_preserving_ids(indexed, monkeypatch, version, backup_fails):
-    index, root, source = indexed
-    (root / "Выпуск.cbz").touch()
-    before = refresh(index, source)
-    original = before.catalog.folders[Path(".")][0]
+def use_legacy_schema(index, version):
     with sqlite3.connect(index.path) as db:
         for column in ("name", "kind", "resolved_key", "volume_path", "identity_key", "verification"):
             db.execute(f"ALTER TABLE sources DROP COLUMN {column}")
@@ -586,6 +581,15 @@ def test_migration_backs_up_before_preserving_ids(indexed, monkeypatch, version,
             db.execute("ALTER TABLE sources DROP COLUMN applied_generation")
             db.execute("UPDATE sources SET scan_result='partial'")
         db.execute(f"PRAGMA user_version={version}")
+
+
+@pytest.mark.parametrize("version, backup_fails", [(1, False), (2, False), (2, True)])
+def test_migration_backs_up_before_preserving_ids(indexed, monkeypatch, version, backup_fails):
+    index, root, source = indexed
+    (root / "Выпуск.cbz").touch()
+    before = refresh(index, source)
+    original = before.catalog.folders[Path(".")][0]
+    use_legacy_schema(index, version)
     if backup_fails:
         data = index.path.read_bytes()
 
@@ -615,6 +619,107 @@ def test_migration_backs_up_before_preserving_ids(indexed, monkeypatch, version,
     (root / "Чужой выпуск.cbz").unlink()
     confirmed = index.confirm(source.id, Event())
     assert index.refresh(confirmed.source, Event()).catalog.folders[Path(".")][0] == original
+
+
+def test_disabled_offline_legacy_source_allows_new_independent_root(indexed, tmp_path, monkeypatch):
+    index, root, source = indexed
+    (root / "Выпуск.cbz").touch()
+    original = refresh(index, source).catalog.folders[Path(".")][0]
+    use_legacy_schema(index, 2)
+    offline = root.rename(tmp_path / "Отключённый том")
+    migrated, = index.initialize(str(root), Event())
+    assert migrated.source.id == source.id and migrated.source.verification == "confirmation"
+    index.set_active(source.id, False, Event())
+
+    independent = tmp_path / "Независимая"
+    independent.mkdir()
+    identity = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\NewRoot"
+    locate = comics_locations.locate
+
+    def locate_new_volume(path):
+        if Path(path) == independent:
+            return comics_locations.Location(str(independent.resolve()), identity, identity)
+        return locate(path)
+
+    monkeypatch.setattr(comics_locations, "locate", locate_new_volume)
+    new = index.add(str(independent), Event()).source
+    assert new.active and new.id != source.id
+    old = index.read(source.id).source
+    assert not old.active and not old.identity_key and old.file_count == 1
+    with pytest.raises(comics_index.SourceError, match="Сначала подтвердите"):
+        index.set_active(source.id, True, Event())
+    with pytest.raises(comics_index.SourceError, match="Не удалось подтвердить"):
+        index.confirm(source.id, Event())
+    with sqlite3.connect(index.path) as db:
+        assert db.execute("SELECT id, relative_path FROM entries WHERE source_id=?", (source.id,)).fetchall() == [
+            (original.id, original.path.as_posix()),
+        ]
+    offline.rename(root)
+    index.confirm(source.id, Event())
+    restored = index.set_active(source.id, True, Event())
+    assert restored.source.id == source.id
+    assert restored.catalog.folders[Path(".")][0].id == original.id
+
+
+def test_known_overlap_rejected_for_disabled_unbound_source(indexed, monkeypatch):
+    index, root, source = indexed
+    child = root / "Вложенная"
+    child.mkdir()
+    use_legacy_schema(index, 2)
+    index.initialize(str(root), Event())
+    index.set_active(source.id, False, Event())
+    locate = comics_locations.locate
+
+    def locate_without_old_guid(path):
+        location = locate(path)
+        if Path(path) == root:
+            return comics_locations.Location(location.resolved, "", "")
+        return location
+
+    monkeypatch.setattr(comics_locations, "locate", locate_without_old_guid)
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.add(str(child), Event())
+    assert not index.read(source.id).source.active
+
+
+def test_confirmed_legacy_sources_cannot_be_enabled_if_they_overlap(indexed):
+    index, root, source = indexed
+    child = root / "Вложенная"
+    child.mkdir()
+    use_legacy_schema(index, 2)
+    with sqlite3.connect(index.path) as db:
+        db.execute("UPDATE sources SET active=0")
+        db.execute("INSERT INTO sources (id,root,root_key,scan_result) VALUES (?,?,?,'complete')",
+                   ("nested", str(child), comics_locations.path_key(str(child))))
+    index.initialize(str(root), Event())
+    index.confirm(source.id, Event())
+    index.confirm("nested", Event())
+    assert index.set_active(source.id, True, Event()).source.active
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.set_active("nested", True, Event())
+    assert not index.read("nested").source.active
+
+
+@pytest.mark.parametrize("problem", ["offline", "unknown", "replaced"])
+def test_reactivation_rechecks_saved_identity(indexed, monkeypatch, problem):
+    index, root, source = indexed
+    (root / "Выпуск.cbz").touch()
+    original = refresh(index, source).catalog.folders[Path(".")][0]
+    saved = index.set_active(source.id, False, Event()).source
+
+    def changed_location(_path):
+        if problem == "offline":
+            raise FileNotFoundError(root)
+        identity = "" if problem == "unknown" else "different-volume"
+        return comics_locations.Location(saved.resolved_key, "", identity)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comics_locations, "locate", changed_location)
+        warning = "другой носитель" if problem == "replaced" else "подтвердить носитель"
+        with pytest.raises(comics_index.SourceError, match=warning):
+            index.set_active(source.id, True, Event())
+        assert index.read(source.id).source == saved
+    assert index.set_active(source.id, True, Event()).catalog.folders[Path(".")][0] == original
 
 
 def test_independent_sources_survive_restart_and_disable(indexed, tmp_path):
