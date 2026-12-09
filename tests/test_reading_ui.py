@@ -115,7 +115,9 @@ def test_broken_history_does_not_block_converter(tmp_path, monkeypatch):
     app = create_app([])
     win = MainWindow(core.Settings(wiki_enabled=False))
     assert win.reading_tab is None
-    assert win.tabs.count() == 4
+    assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
+        "Конвертация", "Библиотека", "Моё чтение", "Полная библиотека", "Комиксы и манга",
+    ]
     assert path.read_bytes() == original
     assert win.convert_tab is not None
     win.close()
