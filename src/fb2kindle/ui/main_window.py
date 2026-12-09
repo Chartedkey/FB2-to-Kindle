@@ -6,7 +6,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QTimer
+from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QMessageBox, QStyleFactory, QTabWidget
 
@@ -74,7 +74,17 @@ class MainWindow(QMainWindow):
 
         self.archive_tab = ArchiveTab(self)
         self.tabs.addTab(self.archive_tab, "Полная библиотека")
-        self.tabs.setCurrentIndex(self.s.last_tab if self.s.last_tab in (0, 1, 2, 3) else 0)
+        self.comics_tab = None
+        try:
+            from .comics_tab import ComicsTab
+            self.comics_tab = ComicsTab(self.s)
+            self.tabs.addTab(self.comics_tab, "Комиксы и манга")
+        except Exception as err:
+            label = QLabel("Каталог комиксов недоступен.\n" + str(err))
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            self.tabs.addTab(label, "Комиксы и манга")
+        self.tabs.setCurrentIndex(self.s.last_tab if 0 <= self.s.last_tab < self.tabs.count() else 0)
         self._on_tab(self.tabs.currentIndex())
         QTimer.singleShot(4000, self.reading_report_notice)
 
@@ -94,6 +104,8 @@ class MainWindow(QMainWindow):
                 self.archive_tab.library_refreshed()
             else:
                 self.archive_tab.ensure_loaded()
+        elif self.comics_tab is not None and self.tabs.widget(idx) is self.comics_tab:
+            self.comics_tab.ensure_loaded()
 
     def notify(self, text: str, ms: int = 8000):
         self.lbl_msg.setText(text)
@@ -207,6 +219,8 @@ class MainWindow(QMainWindow):
             if self.convert_tab.converter:
                 self.convert_tab.converter.cancel()
         self.archive_tab.shutdown()
+        if self.comics_tab is not None:
+            self.comics_tab.shutdown()
         self.library_tab.shutdown()
         if self.reading_tab:
             self.reading_tab.shutdown()

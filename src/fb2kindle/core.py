@@ -94,6 +94,7 @@ class Settings:
     last_tab: int = 0
     archive_index: str = ""
     archive_root: str = ""
+    comics_root: str = ""
 
     @staticmethod
     def path() -> Path:
