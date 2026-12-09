@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -12,7 +13,7 @@ from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListView, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from .. import comics_catalog, core
+from .. import comics_catalog, comics_index, core
 from .common import bold, button, card, muted
 
 
@@ -39,8 +40,10 @@ class CatalogModel(QAbstractListModel):
             return entry.title
         if role == Qt.ItemDataRole.DecorationRole:
             return self.folder_icon if entry.is_folder else self.issue_icon
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return entry.path.name
+        if role == Qt.ItemDataRole.UserRole:
+            return entry.available
+        if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleDescriptionRole):
+            return entry.path.name if entry.available else f"{entry.path.name} — недоступно"
         return None
 
 
@@ -67,7 +70,7 @@ class CatalogCard(QStyledItemDelegate):
         title_bounds = bounds.adjusted(12, bounds.height() - 39, -12, -5)
         title = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideRight, title_bounds.width())
         painter.setFont(option.font)
-        painter.setPen(QColor("#1B1B1B"))
+        painter.setPen(QColor("#1B1B1B" if index.data(Qt.ItemDataRole.UserRole) else "#6A6A6A"))
         painter.drawText(title_bounds, Qt.AlignmentFlag.AlignCenter, title)
         painter.restore()
 
@@ -75,12 +78,30 @@ class CatalogCard(QStyledItemDelegate):
         return QSize(166, 157)
 
 
-def _scan_into(root: Path, cancelled: Event, result: SimpleQueue):
+@dataclass(frozen=True)
+class IndexResponse:
+    snapshot: comics_index.Snapshot | None = None
+    error: str = ""
+
+
+def _index_task(legacy_root: str, folder: str | None, source: comics_index.Source | None,
+                cancelled: Event, result: SimpleQueue):
     try:
-        catalog = comics_catalog.scan(root, cancelled)
-    except Exception:
-        catalog = comics_catalog.Catalog(inaccessible={comics_catalog.ROOT})
-    result.put(catalog)
+        index = comics_index.ComicsIndex(core.data_dir() / "comics.sqlite3")
+        if source is None:
+            snapshot = index.select(legacy_root, folder, cancelled)
+        else:
+            generation = index.start_scan(source, cancelled)
+            if generation is not None:
+                try:
+                    catalog = comics_catalog.scan(Path(source.root), cancelled)
+                except (OSError, ValueError):
+                    catalog = comics_catalog.Catalog(inaccessible={comics_catalog.ROOT})
+                index.finish_scan(source, generation, catalog, cancelled)
+            snapshot = index.read()
+        result.put(IndexResponse(snapshot))
+    except Exception as error:
+        result.put(IndexResponse(error=str(error) or type(error).__name__))
 
 
 class ComicsTab(QWidget):
@@ -90,6 +111,10 @@ class ComicsTab(QWidget):
         self.settings = settings
         self.folder = comics_catalog.ROOT
         self.catalog: comics_catalog.Catalog | None = None
+        self.source: comics_index.Source | None = None
+        self.loaded = False
+        self.error = ""
+        self.scanning = False
         self.result: SimpleQueue | None = None
         self.cancelled = Event()
         self.poll = QTimer(self, interval=40)
@@ -153,44 +178,56 @@ class ComicsTab(QWidget):
         self._show_folder()
 
     def ensure_loaded(self):
-        if self.settings.comics_root and self.catalog is None and self.result is None:
-            self._start_scan()
+        if not self.loaded and self.result is None:
+            self._request()
 
     def choose_folder(self):
         # A saved network path may be unavailable, so start the chooser at its default location.
         folder = QFileDialog.getExistingDirectory(self, "Папка с комиксами")
         if folder:
-            self.settings.comics_root = folder
-            self.settings.save()
-            self.folder = comics_catalog.ROOT
-            self.catalog = None
-            self._start_scan()
+            self._request(folder=folder)
 
     def _start_scan(self):
-        if not self.settings.comics_root:
-            return
+        self._request(source=self.source)
+
+    def _request(self, *, folder=None, source=None):
         self.cancelled.set()
         self.cancelled = Event()
         self.result = SimpleQueue()
+        self.scanning = source is not None
+        self.error = ""
         self._show_folder()
         try:
-            Thread(target=_scan_into, args=(Path(self.settings.comics_root), self.cancelled, self.result),
-                   daemon=True).start()
-        except RuntimeError:
-            self.result.put(comics_catalog.Catalog(inaccessible={comics_catalog.ROOT}))
+            Thread(target=_index_task, args=(self.settings.comics_root, folder, source, self.cancelled,
+                                             self.result), daemon=True).start()
+        except RuntimeError as error:
+            self.result.put(IndexResponse(error=str(error)))
         self.poll.start()
 
     def _receive(self):
         if self.result is None:
             return
         try:
-            self.catalog = self.result.get_nowait()
+            response = self.result.get_nowait()
         except Empty:
             return
         self.result = None
         self.poll.stop()
-        while self.folder != comics_catalog.ROOT and self.folder not in self.catalog.folders:
-            self.folder = self.folder.parent
+        self.error = response.error
+        if response.snapshot is not None:
+            snapshot = response.snapshot
+            if (self.source and self.source.id) != (snapshot.source and snapshot.source.id):
+                self.folder = comics_catalog.ROOT
+            self.source, self.catalog = snapshot.source, snapshot.catalog
+            self.loaded = True
+            if self.source and self.settings.comics_root != self.source.root:
+                self.settings.comics_root = self.source.root
+                self.settings.save()
+            while self.folder != comics_catalog.ROOT and self.folder not in self.catalog.folders:
+                self.folder = self.folder.parent
+            if self.source and self.source.scan_result == "never" and not self.scanning:
+                self._start_scan()
+                return
         self._show_folder()
 
     def shutdown(self):
@@ -214,7 +251,7 @@ class ComicsTab(QWidget):
         self._show_folder()
 
     def _show_folder(self):
-        root = self.settings.comics_root
+        root = self.source.root if self.source else self.settings.comics_root
         connected = bool(root)
         self.empty.setVisible(not connected)
         self.toolbar.setVisible(connected)
@@ -233,14 +270,20 @@ class ComicsTab(QWidget):
         self.breadcrumbs.setToolTip(escape(str(Path(root) / self.folder)))
 
         message = ""
-        if self.result is not None:
-            message = "Сканирование папки…"
-        elif self.catalog:
+        if self.error:
+            message = "Индекс комиксов недоступен. " + self.error
+        elif self.result is not None:
+            message = "Сканирование папки…" if self.scanning else "Загрузка каталога…"
+        elif self.catalog and connected:
             errors = self.catalog.inaccessible
-            if self.folder in errors:
-                message = "Папка недоступна. Проверьте путь и права доступа, затем обновите каталог."
+            unavailable_folder = any(entry.path == self.folder and not entry.available
+                                     for entry in self.catalog.folders.get(self.folder.parent, []))
+            if self.folder in errors or not errors.isdisjoint(self.folder.parents) or unavailable_folder:
+                message = "Папка недоступна. Показан сохранённый каталог."
             elif errors:
-                message = "Некоторые файлы или папки недоступны. Показаны доступные элементы."
+                message = "Некоторые файлы или папки недоступны. Показан сохранённый каталог."
+            elif children and any(not entry.available for entry in children):
+                message = "Некоторые записи недоступны."
             elif not children:
                 message = "В этой папке пока нет файлов CBZ или вложенных папок."
         self.message.setText(message)
