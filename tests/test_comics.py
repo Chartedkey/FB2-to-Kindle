@@ -13,7 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fb2kindle import comics_catalog, comics_index, core
+from fb2kindle import comics_catalog, comics_index, comics_locations, core
 from fb2kindle.comics_catalog import Availability
 from fb2kindle.ui import comics_tab
 from fb2kindle.ui.main_window import MainWindow, create_app
@@ -130,10 +130,11 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         win.tabs.setCurrentIndex(4)
         assert win.tabs.tabText(4) == "Комиксы и манга"
         tab = win.comics_tab
+        wait_for(lambda: tab.loaded)
         assert tab.add.isVisible()
         capture(win, "12-comics-empty.png")
         tab.add.click()
-        wait_for(lambda: tab.result is None)
+        wait_for(lambda: not tab.jobs)
         assert core.Settings.load().comics_root == str(root), tab.message.text()
         wait_for(lambda: tab.grid.visualRect(tab.model.index(4, 0)).isValid())
         capture(win, "13-comics-catalog.png")
@@ -144,7 +145,7 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         assert "Атлас неба" in tab.breadcrumbs.text()
         (folder / "Выпуск 1.cbz").touch()
         tab.refresh.click()
-        wait_for(lambda: tab.result is None)
+        wait_for(lambda: not tab.jobs)
         assert [item.title for item in tab.model.entries] == ["Выпуск 1", "Выпуск 2"]
         tab.back.click()
         assert tab.folder == Path("Атлас неба")
@@ -167,25 +168,25 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         assert win.s.comics_root == str(root)
         assert (win.s.output_format, win.s.workers) == ("azw8", 2)
         tab = win.comics_tab
-        wait_for(lambda: tab.result is None)
+        wait_for(lambda: not tab.jobs)
         assert [item.title for item in tab.model.entries] == [
             "Атлас неба", "Город фонарей", "Дальний берег", "Летний выпуск 2", "Летний выпуск 10",
         ]
         assert not scanned
-        ids = [entry.id for entry in tab.model.entries]
+        ids = [card.entry.id for card in tab.model.entries]
         disconnected = root.rename(tmp_path / "Отключена")
         tab.refresh.click()
-        wait_for(lambda: tab.result is None)
-        assert "Папка недоступна" in tab.message.text()
-        assert [entry.id for entry in tab.model.entries] == ids
-        assert all(entry.availability is Availability.LAST_KNOWN for entry in tab.model.entries)
-        assert all(entry.last_known_present for entry in tab.model.entries)
+        wait_for(lambda: not tab.jobs)
+        assert "Недоступен" in tab.message.text()
+        assert [card.entry.id for card in tab.model.entries] == ids
+        assert all(card.entry.availability is Availability.LAST_KNOWN for card in tab.model.entries)
+        assert all(card.entry.last_known_present for card in tab.model.entries)
         assert "состояние не проверено" in tab.model.index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
         disconnected.rename(root)
         tab.refresh.click()
-        wait_for(lambda: tab.result is None)
-        assert [entry.id for entry in tab.model.entries] == ids
-        assert all(entry.available for entry in tab.model.entries)
+        wait_for(lambda: not tab.jobs)
+        assert [card.entry.id for card in tab.model.entries] == ids
+        assert all(card.entry.available for card in tab.model.entries)
         assert win.s.comics_root == str(root)
         win.tabs.setCurrentIndex(0)
         assert win.tabs.currentWidget() is win.convert_tab
@@ -193,8 +194,9 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         win.close()
 
 
-def test_scan_does_not_block_window_and_can_be_replaced(app, tmp_path, monkeypatch):
+def test_slow_source_does_not_block_window_or_another_source(app, tmp_path, monkeypatch):
     root, replacement = tmp_path / "Медленная", tmp_path / "Доступная"
+    root.mkdir()
     replacement.mkdir()
     (replacement / "Новый.cbz").touch()
     started, release, finished = Event(), Event(), Event()
@@ -223,13 +225,14 @@ def test_scan_does_not_block_window_and_can_be_replaced(app, tmp_path, monkeypat
         tick = Event()
         QTimer.singleShot(0, tick.set)
         wait_for(tick.is_set)
-        assert tab.result is not None
+        assert tab.jobs
         win.tabs.setCurrentIndex(0)
         tab.choose_folder()
-        wait_for(lambda: tab.result is None)
+        wait_for(lambda: any(card.title == "Новый" for card in tab.model.entries))
+        assert not finished.is_set()
         release.set()
         assert finished.wait(timeout=2)
-        app.processEvents()
+        wait_for(lambda: not tab.jobs)
         assert [entry.title for entry in tab.model.entries] == ["Новый"]
     finally:
         release.set()
@@ -255,8 +258,8 @@ def indexed(tmp_path):
     root = tmp_path / "Коллекция"
     root.mkdir()
     index = comics_index.ComicsIndex(tmp_path / "comics.sqlite3")
-    snapshot = index.select(str(root), None, Event())
-    return index, root, snapshot.source
+    index.initialize("", Event())
+    return index, root, index.add(str(root), Event()).source
 
 
 def refresh(index, source):
@@ -264,7 +267,7 @@ def refresh(index, source):
     generation = index.start_scan(source, cancelled)
     catalog = comics_catalog.scan(Path(source.root), cancelled)
     assert index.finish_scan(source, generation, catalog, cancelled)
-    return index.read()
+    return index.read(source.id)
 
 
 def test_index_migrates_once_and_preserves_catalog_and_file_metadata(indexed):
@@ -280,7 +283,7 @@ def test_index_migrates_once_and_preserves_catalog_and_file_metadata(indexed):
     assert (entry.size, entry.modified_ns) == (4, issue.stat().st_mtime_ns)
 
     restarted = comics_index.ComicsIndex(index.path)
-    snapshot = restarted.select(str(root.parent / "Старая настройка"), None, Event())
+    snapshot, = restarted.initialize(str(root.parent / "Старая настройка"), Event())
     assert snapshot.source == first.source
     assert snapshot.catalog == first.catalog
     unchanged = refresh(restarted, source)
@@ -295,7 +298,7 @@ def test_index_migrates_once_and_preserves_catalog_and_file_metadata(indexed):
     assert changed.id == entry.id
     assert (changed.size, changed.modified_ns) == (len(b"updated content"), issue.stat().st_mtime_ns)
     with sqlite3.connect(index.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
         assert db.execute("SELECT COUNT(*) FROM sources").fetchone() == (1,)
         assert db.execute("SELECT COUNT(*) FROM entries").fetchone() == (3,)
 
@@ -355,7 +358,7 @@ def test_partial_scan_confirms_absence_only_in_completed_folders(indexed, monkey
         assert (after[key].availability, after[key].last_known_present) == (state, last_present)
         if key in before:
             assert after[key].id == before[key].id
-    assert comics_index.ComicsIndex(index.path).read() == partial
+    assert comics_index.ComicsIndex(index.path).read(source.id) == partial
 
 
 def test_mid_iteration_error_preserves_unseen_entries(indexed, monkeypatch):
@@ -448,7 +451,7 @@ def test_scan_cancellation_at_commit_boundary(indexed, monkeypatch, before_commi
 
         def execute(self, sql, *args):
             result = self.db.execute(sql, *args)
-            if before_commit and sql.startswith("UPDATE sources SET scan_result"):
+            if before_commit and sql.lstrip().startswith("UPDATE sources SET scan_result"):
                 pause()
             return result
 
@@ -467,28 +470,27 @@ def test_scan_cancellation_at_commit_boundary(indexed, monkeypatch, before_commi
         pending = pool.submit(index.finish_scan, source, generation, catalog, cancelled)
         try:
             assert at_boundary.wait(timeout=5)
-            assert comics_index.ComicsIndex(index.path).read() == previous
+            assert comics_index.ComicsIndex(index.path).read(source.id) == previous
             cancelled.set()
         finally:
             resume.set()
         assert pending.result(timeout=5) is not before_commit
-    applied = index.read()
+    applied = index.read(source.id)
     if before_commit:
         assert applied == previous
     else:
         assert [entry.title for entry in applied.catalog.folders[Path(".")]] == ["Новый", "Прежний"]
 
 
-def test_stale_scan_cannot_write_after_source_switch_or_newer_scan(indexed):
+def test_stale_scan_cannot_write_after_disabling_or_newer_scan(indexed):
     index, root, first = indexed
     old = index.start_scan(first, Event())
-    other = index.select(str(root), str(root.parent / "Другая"), Event()).source
+    index.set_active(first.id, False, Event())
     stale = comics_catalog.Catalog(folders={Path("."): [comics_catalog.Entry(Path("Старый.cbz"), False)]})
-    assert other.id != first.id
     assert not index.finish_scan(first, old, stale, Event())
-    assert index.read().catalog.folders[Path(".")] == []
+    assert index.read(first.id).catalog.folders[Path(".")] == []
 
-    original = index.select("", str(root), Event()).source
+    original = index.set_active(first.id, True, Event()).source
     assert original.id == first.id
     assert not index.finish_scan(original, old, stale, Event())
     superseded = index.start_scan(original, Event())
@@ -501,7 +503,7 @@ def test_stale_scan_cannot_write_after_source_switch_or_newer_scan(indexed):
         newer_started.set()
         assert apply_newer.wait(timeout=5)
         assert index.finish_scan(original, generation, comics_catalog.scan(root, cancelled), cancelled)
-        return index.read()
+        return index.read(original.id)
 
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(newer_scan)
@@ -511,7 +513,7 @@ def test_stale_scan_cannot_write_after_source_switch_or_newer_scan(indexed):
         finally:
             apply_newer.set()
         current = pending.result(timeout=5)
-    assert index.read() == current
+    assert index.read(original.id) == current
 
 
 @pytest.mark.parametrize("unsupported", [False, True])
@@ -519,7 +521,7 @@ def test_bad_index_is_preserved_and_converter_remains_available(app, tmp_path, u
     db_path = core.data_dir() / "comics.sqlite3"
     if unsupported:
         index = comics_index.ComicsIndex(db_path)
-        index.select("", None, Event())
+        index.initialize("", Event())
         with sqlite3.connect(db_path) as db:
             db.execute("PRAGMA user_version = 999")
     else:
@@ -531,7 +533,7 @@ def test_bad_index_is_preserved_and_converter_remains_available(app, tmp_path, u
     win = MainWindow()
     try:
         win.tabs.setCurrentIndex(4)
-        wait_for(lambda: win.comics_tab.result is None)
+        wait_for(lambda: not win.comics_tab.jobs)
         assert "Индекс комиксов недоступен" in win.comics_tab.message.text()
         assert core.Settings.load().comics_root == root
         win.tabs.setCurrentIndex(0)
@@ -557,49 +559,265 @@ def test_replacing_initial_load_during_database_creation(indexed, monkeypatch, t
     monkeypatch.setattr(index, "_create", slow_create)
     cancelled = Event()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        initial = pool.submit(index.select, str(root.parent / "Прежний источник"), None, cancelled)
+        initial = pool.submit(index.initialize, str(root.parent / "Прежний источник"), cancelled)
         try:
             assert started.wait(timeout=5)
             cancelled.set()
-            chosen = pool.submit(comics_index.ComicsIndex(path).select, "", str(root), Event())
+            chosen = pool.submit(comics_index.ComicsIndex(path).initialize, str(root), Event())
         finally:
             release.set()
         initial.result(timeout=5)
-        selected = chosen.result(timeout=5)
+        selected, = chosen.result(timeout=5)
     assert selected.source.root == str(root)
-    assert index.read() == selected
+    assert index.read_all() == [selected]
 
 
-@pytest.mark.parametrize("backup_fails", [False, True])
-def test_migration_from_v1_backs_up_before_preserving_ids(indexed, monkeypatch, backup_fails):
+@pytest.mark.parametrize("version, backup_fails", [(1, False), (2, False), (2, True)])
+def test_migration_backs_up_before_preserving_ids(indexed, monkeypatch, version, backup_fails):
     index, root, source = indexed
     (root / "Выпуск.cbz").touch()
     before = refresh(index, source)
     original = before.catalog.folders[Path(".")][0]
     with sqlite3.connect(index.path) as db:
-        db.execute("ALTER TABLE sources DROP COLUMN applied_generation")
-        db.execute("UPDATE sources SET scan_result='partial'")
-        db.execute("PRAGMA user_version=1")
+        for column in ("name", "kind", "resolved_key", "volume_path", "identity_key", "verification"):
+            db.execute(f"ALTER TABLE sources DROP COLUMN {column}")
+        db.execute("CREATE UNIQUE INDEX one_active_source ON sources(active) WHERE active=1")
+        if version == 1:
+            db.execute("ALTER TABLE sources DROP COLUMN applied_generation")
+            db.execute("UPDATE sources SET scan_result='partial'")
+        db.execute(f"PRAGMA user_version={version}")
     if backup_fails:
         data = index.path.read_bytes()
 
         def unavailable():
             raise PermissionError("Cannot write the backup")
 
-        monkeypatch.setattr(index, "_backup_v1", unavailable)
+        monkeypatch.setattr(index, "_backup", unavailable)
         with pytest.raises(PermissionError):
-            index.select(str(root), None, Event())
+            index.initialize(str(root), Event())
         assert index.path.read_bytes() == data
         return
 
-    migrated = index.select(str(root), None, Event())
-    assert migrated.source.id == source.id
+    migrated, = index.initialize(str(root), Event())
+    assert migrated.source.id == source.id and migrated.source.verification == "confirmation"
     entry = migrated.catalog.folders[Path(".")][0]
     assert entry.id == original.id and entry.availability is Availability.LAST_KNOWN
     assert entry.last_known_present
-    backup, = root.parent.glob("comics.before-v2-*.sqlite3")
+    backup, = root.parent.glob("comics.before-v3-*.sqlite3")
     with sqlite3.connect(backup) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert db.execute("PRAGMA user_version").fetchone() == (version,)
         assert db.execute("SELECT id FROM entries").fetchone() == (original.id,)
         assert db.execute("SELECT id FROM sources").fetchone() == (source.id,)
-    assert refresh(index, source).catalog.folders[Path(".")][0] == original
+    (root / "Чужой выпуск.cbz").touch()
+    refused = index.refresh(migrated.source, Event())
+    assert refused.catalog.folders[Path(".")] == [entry]
+    assert refused.source.verification == "confirmation"
+    (root / "Чужой выпуск.cbz").unlink()
+    confirmed = index.confirm(source.id, Event())
+    assert index.refresh(confirmed.source, Event()).catalog.folders[Path(".")][0] == original
+
+
+def test_independent_sources_survive_restart_and_disable(indexed, tmp_path):
+    index, first, source = indexed
+    second, third = tmp_path / "Другая", tmp_path / "Третья"
+    for folder in (first, second, third):
+        folder.mkdir(exist_ok=True)
+        (folder / "Одинаковое имя.cbz").write_bytes(b"synthetic fixture")
+    other = index.add(str(second), Event()).source
+    last = index.add(str(third), Event()).source
+    first_snapshot = index.refresh(source, Event())
+    other_snapshot = index.refresh(other, Event())
+    old_id = first_snapshot.catalog.folders[Path(".")][0].id
+    assert old_id != other_snapshot.catalog.folders[Path(".")][0].id
+    index.update(other.id, name="Манга из дома", kind="manga", cancelled=Event())
+    other_snapshot = index.read(other.id)
+    (first / "Новый.cbz").touch()
+    index.refresh(source, Event())
+    assert index.read(other.id) == other_snapshot
+    index.set_active(source.id, False, Event())
+    assert index.read(source.id).catalog.folders[Path(".")] == []
+    index.set_active(other.id, False, Event())
+    index.set_active(last.id, False, Event())
+    restarted = comics_index.ComicsIndex(index.path)
+    saved = restarted.initialize(str(first), Event())
+    assert len(saved) == 3 and not any(item.source.active for item in saved)
+    assert saved[1].source.id == other.id and saved[1].source.name == "Манга из дома"
+    assert saved[1].source.kind == "manga" and saved[1].source.file_count == 1
+    assert saved[1].source.scanned_at_ns == other_snapshot.source.scanned_at_ns
+    restored = restarted.set_active(source.id, True, Event())
+    issue = next(e for e in restored.catalog.folders[Path(".")] if e.title == "Одинаковое имя")
+    assert issue.id == old_id
+    assert all((folder / "Одинаковое имя.cbz").read_bytes() == b"synthetic fixture"
+               for folder in (first, second, third))
+
+
+def test_reject_duplicate_and_parent_or_child_even_if_disabled(indexed, tmp_path):
+    index, root, source = indexed
+    nested = root / "Вложенная"
+    nested.mkdir()
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.add(str(root), Event())
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.add(str(tmp_path), Event())
+    index.set_active(source.id, False, Event())
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.add(str(nested), Event())
+    assert [item.source.id for item in index.read_all()] == [source.id]
+
+
+@pytest.mark.parametrize("change", ["before", "after", "unknown"])
+def test_mocked_windows_volume_change_retains_old_catalog(tmp_path, monkeypatch, change):
+    root = tmp_path / "Коллекция"
+    root.mkdir()
+    old_issue = root / "Старый.cbz"
+    old_issue.write_bytes(b"old")
+    original_guid = "11111111-2222-3333-4444-555555555555"
+    other_guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    guid = original_guid
+
+    def final_path(_path):
+        return f"\\\\?\\Volume{{{guid}}}\\Comics" if guid else ""
+
+    monkeypatch.setattr(comics_locations, "_windows_volume_path", final_path)
+    monkeypatch.setattr(comics_locations, "locate",
+                        lambda path: comics_locations._windows_location(Path(path), str(Path(path).resolve())))
+    index = comics_index.ComicsIndex(tmp_path / "comics.sqlite3")
+    index.initialize("", Event())
+    source = index.add(str(root), Event()).source
+    first = index.refresh(source, Event()).catalog.folders[Path(".")][0]
+    (root / "Чужой.cbz").write_bytes(b"new")
+    scan = comics_catalog.scan
+    scanned = []
+
+    def switch_after_scan(path, cancelled):
+        nonlocal guid
+        scanned.append(path)
+        result = scan(path, cancelled)
+        guid = other_guid
+        return result
+
+    monkeypatch.setattr(comics_catalog, "scan", switch_after_scan)
+    if change != "after":
+        guid = other_guid if change == "before" else ""
+    refreshed = index.refresh(source, Event())
+    assert bool(scanned) == (change == "after")
+    assert refreshed.source.verification == ("unverified" if change == "unknown" else "mismatch")
+    assert refreshed.source.scan_result == "unavailable"
+    assert refreshed.source.id == source.id and refreshed.source.identity_key == source.identity_key
+    old, = refreshed.catalog.folders[Path(".")]
+    assert old.id == first.id and old.availability is Availability.LAST_KNOWN
+    assert old_issue.read_bytes() == b"old"
+
+
+def test_mocked_windows_mount_aliases_overlap(tmp_path, monkeypatch):
+    folder, alias, other = (tmp_path / name for name in ("Корень", "Другой путь", "Другая папка"))
+    for path in (folder, alias, other):
+        path.mkdir()
+    volume = "11111111-2222-3333-4444-555555555555"
+    suffixes = {folder: r"\Library", alias: r"\LIBRARY\Inner", other: r"\library2"}
+    monkeypatch.setattr(comics_locations, "_windows_volume_path",
+                        lambda path: f"\\\\?\\Volume{{{volume}}}" + suffixes[path])
+    monkeypatch.setattr(comics_locations, "locate",
+                        lambda path: comics_locations._windows_location(Path(path), str(Path(path).resolve())))
+    index = comics_index.ComicsIndex(tmp_path / "comics.sqlite3")
+    index.initialize("", Event())
+    index.add(str(folder), Event())
+    with pytest.raises(comics_index.SourceError, match="перекрывается"):
+        index.add(str(alias), Event())
+    assert index.add(str(other), Event()).source.active
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses the native Windows volume API and NTFS junction")
+def test_native_windows_guid_and_junction_are_resolved(tmp_path):
+    root = tmp_path / "Книги"
+    root.mkdir()
+    alias = tmp_path / "Соединение"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root)], check=True)
+    try:
+        location = comics_locations.locate(str(root))
+        assert comics_locations.VOLUME_PATH.match(location.volume_path)
+        assert comics_locations.locate(str(alias)).identity == location.identity
+        index = comics_index.ComicsIndex(tmp_path / "comics.sqlite3")
+        index.initialize("", Event())
+        index.add(str(root), Event())
+        with pytest.raises(comics_index.SourceError, match="перекрывается"):
+            index.add(str(alias), Event())
+    finally:
+        alias.rmdir()
+
+
+def test_source_manager_and_combined_catalog(app, tmp_path, monkeypatch):
+    first, second = tmp_path / "Графические романы", tmp_path / "Манга"
+    for root, issue in ((first, "Север"), (second, "Восток")):
+        series = root / "Избранное"
+        series.mkdir(parents=True)
+        (series / f"{issue}.cbz").touch()
+        (root / f"{issue} 2.cbz").touch()
+        (root / f"{issue} 10.cbz").touch()
+    folders = iter((first, second))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(next(folders)))
+    win = MainWindow()
+    try:
+        win.show()
+        win.tabs.setCurrentIndex(4)
+        tab = win.comics_tab
+        wait_for(lambda: tab.loaded)
+        tab.folders.click()
+        dialog = tab.dialog
+        wait_for(dialog.isVisible)
+        dialog.add.click()
+        wait_for(lambda: not tab.jobs)
+        dialog.add.click()
+        wait_for(lambda: not tab.jobs)
+        first_id, second_id = tab.snapshots
+        tab.edit_source(first_id, "Графические романы", "comics")
+        tab.edit_source(second_id, "Манга", "manga")
+        wait_for(lambda: not tab.jobs)
+        assert dialog.table.rowCount() == 2
+        assert dialog.table.item(0, 3).text() == "3"
+        assert dialog.table.item(1, 2).text() == "Манга"
+        assert dialog.table.item(1, 4).text() == "Доступен"
+        assert dialog.table.item(1, 5).text() != "—"
+        capture(dialog, "14-comics-sources.png")
+        dialog.close()
+        cards = tab.model.entries
+        assert [card.title for card in cards[:2]] == ["Избранное", "Избранное"]
+        assert [card.caption for card in cards[:2]] == ["Графические романы", "Манга"]
+        assert [card.title for card in cards[2:]] == ["Восток 2", "Восток 10", "Север 2", "Север 10"]
+        wait_for(lambda: tab.grid.visualRect(tab.model.index(5, 0)).isValid())
+        capture(win, "15-comics-unified.png")
+        click_card(tab, 1)
+        assert tab.source_id == second_id and [card.title for card in tab.model.entries] == ["Восток"]
+        tab.back.click()
+        click_card(tab, 0)
+        assert tab.source_id == first_id and [card.title for card in tab.model.entries] == ["Север"]
+        tab.breadcrumbs.linkActivated.emit("0")
+
+        tab.folders.click()
+        dialog.table.selectRow(0)
+        old_id = next(card.entry.id for card in tab.model.entries if card.source.id == first_id)
+        dialog.toggle.click()
+        wait_for(lambda: not tab.jobs)
+        assert {card.source.id for card in tab.model.entries} == {second_id}
+        assert "Отключён" in dialog.table.item(0, 4).text()
+        dialog.toggle.click()
+        wait_for(lambda: not tab.jobs)
+        assert next(card.entry.id for card in tab.model.entries if card.source.id == first_id) == old_id
+
+        moved = first.rename(tmp_path / "Отключённый диск")
+        (second / "Восток 11.cbz").touch()
+        dialog.refresh_all.click()
+        wait_for(lambda: not tab.jobs)
+        assert "Недоступен" in dialog.table.item(0, 4).text()
+        assert dialog.table.item(1, 3).text() == "4"
+        assert any(card.title == "Восток 11" for card in tab.model.entries)
+        assert all(card.entry.availability is Availability.LAST_KNOWN for card in tab.model.entries
+                   if card.source.id == first_id)
+        moved.rename(first)
+        dialog.table.selectRow(0)
+        dialog.refresh.click()
+        wait_for(lambda: not tab.jobs)
+        assert dialog.table.item(0, 4).text() == "Доступен"
+        assert next(card.entry.id for card in tab.model.entries if card.source.id == first_id) == old_id
+    finally:
+        win.close()
