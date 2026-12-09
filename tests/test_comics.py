@@ -406,7 +406,7 @@ def test_replacing_initial_load_during_database_creation(indexed, monkeypatch, t
     monkeypatch.setattr(index, "_create", slow_create)
     cancelled = Event()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        initial = pool.submit(index.select, "", None, cancelled)
+        initial = pool.submit(index.select, str(root.parent / "Прежний источник"), None, cancelled)
         try:
             assert started.wait(timeout=5)
             cancelled.set()

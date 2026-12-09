@@ -56,6 +56,9 @@ class ComicsIndex:
                     application = db.execute("PRAGMA application_id").fetchone()[0]
                     if not existed and create and version == application == 0:
                         self._create(db)
+                        # A cancelled source selection must not roll back the schema.
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
                     elif version != SCHEMA_VERSION or application != APPLICATION_ID:
                         raise UnsupportedIndex("Неизвестный формат или версия базы comics.sqlite3.")
                     if create and db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
