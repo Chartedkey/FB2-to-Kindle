@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 from uuid import uuid4
 
-from .comics_catalog import ROOT, Catalog, Entry, sort_key
+from .comics_catalog import ROOT, Availability, Catalog, Entry, sort_key
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPLICATION_ID = 0x46424349  # FBCI
 _INITIALIZE_LOCK = Lock()
 
@@ -59,13 +60,35 @@ class ComicsIndex:
                         # A cancelled source selection must not roll back the schema.
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
-                    elif version != SCHEMA_VERSION or application != APPLICATION_ID:
+                    elif application != APPLICATION_ID or version not in (1, SCHEMA_VERSION):
                         raise UnsupportedIndex("Неизвестный формат или версия базы comics.sqlite3.")
                     if create and db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Повреждена база comics.sqlite3.")
+                    if version == 1:
+                        if not create:
+                            raise UnsupportedIndex("Откройте вкладку для обновления версии базы comics.sqlite3.")
+                        self._backup_v1()
+                        db.execute("ALTER TABLE sources ADD COLUMN applied_generation INTEGER")
+                        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
                     yield db
             finally:
                 db.close()
+
+    def _backup_v1(self):
+        # A separate reader copies the committed snapshot while this writer
+        # holds a reserved lock, before any schema change is made.
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.stem}.before-v2-",
+                                         suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as original:
+                with closing(sqlite3.connect(temporary)) as backup:
+                    original.backup(backup)
+            temporary.replace(temporary.with_suffix(".sqlite3"))
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _create(db):
@@ -79,7 +102,8 @@ class ComicsIndex:
                 scan_result TEXT NOT NULL DEFAULT 'never'
                     CHECK (scan_result IN ('never', 'complete', 'partial', 'unavailable')),
                 scanned_at_ns INTEGER,
-                scan_errors TEXT NOT NULL DEFAULT '[]'
+                scan_errors TEXT NOT NULL DEFAULT '[]',
+                applied_generation INTEGER
             )
         """)
         db.execute("CREATE UNIQUE INDEX one_active_source ON sources(active) WHERE active = 1")
@@ -126,11 +150,18 @@ class ComicsIndex:
             source = Source(row["id"], row["root"], row["scan_result"])
             errors = {Path(path) for path in json.loads(row["scan_errors"])}
             catalog = Catalog(folders={ROOT: []}, inaccessible=errors)
+            applied = row["applied_generation"]
             for record in db.execute("SELECT * FROM entries WHERE source_id=?", (source.id,)):
                 path = Path(record["relative_path"])
                 is_folder = record["kind"] == "folder"
-                available = bool(record["present"]) and path not in errors and errors.isdisjoint(path.parents)
-                entry = Entry(path, is_folder, record["size_bytes"], record["modified_ns"], record["id"], available)
+                present = bool(record["present"])
+                # Schema 1 cannot identify which records a partial scan confirmed.
+                confirmed = record["seen_generation"] == applied if applied is not None else source.scan_result == "complete"
+                availability = Availability.LAST_KNOWN
+                if confirmed and path not in errors:
+                    availability = Availability.PRESENT if present else Availability.ABSENT
+                entry = Entry(path, is_folder, record["size_bytes"], record["modified_ns"], record["id"],
+                              availability, present)
                 catalog.folders.setdefault(path.parent, []).append(entry)
                 if is_folder:
                     catalog.folders.setdefault(path, [])
@@ -153,7 +184,10 @@ class ComicsIndex:
             if cancelled.is_set() or not current or current[0] != generation:
                 return False
             errors = catalog.inaccessible
-            result = "unavailable" if ROOT in errors else "partial" if errors else "complete"
+            if ROOT in errors and not catalog.root_accessible:
+                result = "unavailable"
+            else:
+                result = "partial" if errors else "complete"
             if result != "unavailable":
                 entries = (
                     (uuid4().hex, source.id, entry.path.as_posix(), "folder" if entry.is_folder else "cbz",
@@ -167,11 +201,31 @@ class ComicsIndex:
                         present=1, seen_generation=excluded.seen_generation
                 """, entries)
                 if result == "complete":
-                    db.execute("UPDATE entries SET present=0 WHERE source_id=? AND present=1 AND seen_generation<>?",
-                               (source.id, generation))
-            db.execute("UPDATE sources SET scan_result=?, scanned_at_ns=?, scan_errors=? WHERE id=?",
-                       (result, time.time_ns(), json.dumps(sorted(path.as_posix() for path in errors)), source.id))
+                    db.execute("UPDATE entries SET present=0, seen_generation=? WHERE source_id=? AND seen_generation<>?",
+                               (generation, source.id, generation))
+                else:
+                    self._mark_missing_in_completed_folders(db, source.id, generation, catalog)
+            db.execute("UPDATE sources SET scan_result=?, scanned_at_ns=?, scan_errors=?, applied_generation=? WHERE id=?",
+                       (result, time.time_ns(), json.dumps(sorted(path.as_posix() for path in errors)),
+                        generation, source.id))
             if cancelled.is_set():
                 db.rollback()
                 return False
+            # This decision enters commit. SQLite still owns the writer lock.
+            db.commit()
             return True
+
+    @staticmethod
+    def _mark_missing_in_completed_folders(db, source_id, generation, catalog):
+        rows = db.execute("SELECT id, relative_path FROM entries WHERE source_id=? AND seen_generation<>?",
+                          (source_id, generation))
+        missing = []
+        for row in rows:
+            path = Path(row["relative_path"])
+            if path in catalog.inaccessible:
+                continue
+            # A completed ancestor can also confirm that a whole branch is gone.
+            ancestor = next((parent for parent in path.parents if parent in catalog.folders), None)
+            if ancestor in catalog.completed_folders:
+                missing.append((generation, row["id"]))
+        db.executemany("UPDATE entries SET present=0, seen_generation=? WHERE id=?", missing)

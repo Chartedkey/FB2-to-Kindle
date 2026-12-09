@@ -6,11 +6,18 @@ import os
 import re
 import stat
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from threading import Event
 
 ROOT = Path(".")
 NUMBERS = re.compile(r"([0-9]+)")
+
+
+class Availability(Enum):
+    PRESENT = auto()
+    ABSENT = auto()
+    LAST_KNOWN = auto()
 
 
 @dataclass(frozen=True)
@@ -20,7 +27,12 @@ class Entry:
     size: int | None = None
     modified_ns: int | None = None
     id: str | None = None
-    available: bool = True
+    availability: Availability = Availability.PRESENT
+    last_known_present: bool = True
+
+    @property
+    def available(self) -> bool:
+        return self.availability is Availability.PRESENT
 
     @property
     def title(self) -> str:
@@ -31,6 +43,8 @@ class Entry:
 class Catalog:
     folders: dict[Path, list[Entry]] = field(default_factory=dict)
     inaccessible: set[Path] = field(default_factory=set)
+    completed_folders: set[Path] = field(default_factory=set)
+    root_accessible: bool = False
 
 
 def sort_key(entry: Entry):
@@ -68,7 +82,10 @@ def scan(root: Path, cancelled: Event) -> Catalog:
                 catalog.inaccessible.add(folder)
                 continue
             visited.add(identity)
+            complete = True
             with os.scandir(path) as children:
+                if folder == ROOT:
+                    catalog.root_accessible = True
                 for child in children:
                     if cancelled.is_set():
                         return catalog
@@ -87,6 +104,9 @@ def scan(root: Path, cancelled: Event) -> Catalog:
                             entries.append(Entry(relative, False, child_info.st_size, child_info.st_mtime_ns))
                     except OSError:
                         catalog.inaccessible.add(relative)
+                        complete = False
+            if complete:
+                catalog.completed_folders.add(folder)
         except (OSError, ValueError):
             catalog.inaccessible.add(folder)
         entries.sort(key=sort_key)
@@ -95,6 +115,8 @@ def scan(root: Path, cancelled: Event) -> Catalog:
             current = root.stat()
             if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != root_identity:
                 catalog.inaccessible.add(ROOT)
+                catalog.root_accessible = False
         except OSError:
             catalog.inaccessible.add(ROOT)
+            catalog.root_accessible = False
     return catalog

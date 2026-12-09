@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListView, QSty
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .. import comics_catalog, comics_index, core
+from ..comics_catalog import Availability
 from .common import bold, button, card, muted
 
 
@@ -43,7 +44,12 @@ class CatalogModel(QAbstractListModel):
         if role == Qt.ItemDataRole.UserRole:
             return entry.available
         if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleDescriptionRole):
-            return entry.path.name if entry.available else f"{entry.path.name} — недоступно"
+            if entry.availability is Availability.ABSENT:
+                return f"{entry.path.name} — отсутствие подтверждено"
+            if entry.availability is Availability.LAST_KNOWN:
+                last = "подтверждалось наличие" if entry.last_known_present else "подтверждалось отсутствие"
+                return f"{entry.path.name} — состояние не проверено. Последняя проверка: {last}."
+            return entry.path.name
         return None
 
 
@@ -278,12 +284,14 @@ class ComicsTab(QWidget):
             errors = self.catalog.inaccessible
             unavailable_folder = any(entry.path == self.folder and not entry.available
                                      for entry in self.catalog.folders.get(self.folder.parent, []))
-            if self.folder in errors or not errors.isdisjoint(self.folder.parents) or unavailable_folder:
+            if self.source and self.source.scan_result == "unavailable":
                 message = "Папка недоступна. Показан сохранённый каталог."
+            elif self.folder in errors or unavailable_folder:
+                message = "Папка проверена не полностью. Для непроверенных записей сохранено последнее состояние."
             elif errors:
                 message = "Некоторые файлы или папки недоступны. Показан сохранённый каталог."
             elif children and any(not entry.available for entry in children):
-                message = "Некоторые записи недоступны."
+                message = "Некоторые записи отсутствуют или их состояние не проверено."
             elif not children:
                 message = "В этой папке пока нет файлов CBZ или вложенных папок."
         self.message.setText(message)
