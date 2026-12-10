@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import time
 from collections import OrderedDict
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
+from time import time_ns
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 
 from .. import core
-from ..comics_covers import CoverCache, Request
+from ..comics_covers import RETRY_NS, CoverCache, CoverResult, Request
 
 MAX_WORKERS = 2
 MAX_VISIBLE = 128
@@ -55,8 +55,17 @@ class CoverLoader(QObject):
             self.timer.start()
 
     def retry(self, source_id):
-        self.retry_dates[source_id] = time.time_ns()
+        self.retry_dates[source_id] = time_ns()
         self.misses.clear()
+
+    def _recent_miss(self, key):
+        retry_at = self.misses.get(key)
+        if retry_at is None:
+            return False
+        if time_ns() < retry_at:
+            return True
+        del self.misses[key]
+        return False
 
     def _request(self, row) -> Request | None:
         if not 0 <= row < len(self.rows):
@@ -81,7 +90,7 @@ class CoverLoader(QObject):
         if self.closed:
             return
         request = self._request(row)
-        if request and request.key not in self.images and request.key not in self.misses:
+        if request and request.key not in self.images and not self._recent_miss(request.key):
             self.visible[row] = None
             self.visible.move_to_end(row)
             if len(self.visible) > MAX_VISIBLE:
@@ -96,7 +105,7 @@ class CoverLoader(QObject):
     def _next(self):
         for row in list(self.visible):
             request = self._request(row)
-            if (request is None or request.key in self.images or request.key in self.misses
+            if (request is None or request.key in self.images or self._recent_miss(request.key)
                     or not self._on_screen(row)):
                 del self.visible[row]
                 continue
@@ -109,25 +118,26 @@ class CoverLoader(QObject):
             row = self.cursor
             self.cursor += 1
             request = self._request(row)
-            if request and request.key not in self.pending and request.key not in self.images and request.key not in self.misses:
+            if (request and request.key not in self.pending and request.key not in self.images
+                    and not self._recent_miss(request.key)):
                 return row, request
         return None
 
     def _pump(self):
         while True:
             try:
-                key, image = self.results.get_nowait()
+                key, result = self.results.get_nowait()
             except Empty:
                 break
             row, cancelled = self.pending.pop(key)
             if cancelled.is_set():
                 continue
-            if image.isNull():
-                self.misses[key] = None
+            if result.image.isNull():
+                self.misses[key] = result.retry_at_ns or time_ns() + RETRY_NS
                 if len(self.misses) > MAX_MISSES:
                     self.misses.popitem(last=False)
             elif self._on_screen(row):
-                self.images[key] = QPixmap.fromImage(image)
+                self.images[key] = QPixmap.fromImage(result.image)
                 if len(self.images) > MAX_PIXMAPS:
                     self.images.popitem(last=False)
                 self.changed.emit(row)
@@ -144,16 +154,16 @@ class CoverLoader(QObject):
                 try:
                     Thread(target=self._work, args=(request, key, self.cancelled, retry), daemon=True).start()
                 except RuntimeError:
-                    self.results.put((key, QImage()))
+                    self.results.put((key, CoverResult(QImage())))
         if not self.pending and (not self.view.isVisible() or self.cursor >= len(self.rows) and not self.visible):
             self.timer.stop()
 
     def _work(self, request, key, cancelled, retry):
         try:
-            image = self.cache.load(request, cancelled, retry)
+            result = self.cache.load(request, cancelled, retry)
         except Exception:
-            image = QImage()
-        self.results.put((key, image))
+            result = CoverResult(QImage())
+        self.results.put((key, result))
 
     def shutdown(self):
         self.closed = True

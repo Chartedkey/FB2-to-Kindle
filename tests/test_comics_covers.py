@@ -16,6 +16,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb2kindle import comics_covers as covers, comics_index, comics_locations, core
 from fb2kindle.comics_catalog import ROOT, Availability
+from fb2kindle.ui import comics_cover_loader
 from fb2kindle.ui.comics_tab import COVER_ROLE
 from fb2kindle.ui.main_window import MainWindow
 from test_comics import app, capture, click_card, wait_for
@@ -150,7 +151,7 @@ def cached_source(app, tmp_path):
 def test_cache_restart_offline_update_and_corruption(cached_source, monkeypatch):
     index, path, request, cache = cached_source
     original = path.read_bytes()
-    assert color(cache.load(request, Event())) == "red"
+    assert color(cache.load(request, Event()).image) == "red"
     assert path.read_bytes() == original
     thumbnail = cache.path / (request.key + ".png")
     assert thumbnail.exists()
@@ -161,16 +162,16 @@ def test_cache_restart_offline_update_and_corruption(cached_source, monkeypatch)
         restarted = covers.CoverCache(cache.path)
         offline = replace(request, source=replace(request.source, verification="offline"),
                           entry=replace(request.entry, availability=Availability.LAST_KNOWN))
-        assert color(restarted.load(offline, Event())) == "red"
+        assert color(restarted.load(offline, Event()).image) == "red"
 
     thumbnail.write_bytes(b"invalid")
-    assert color(cache.load(request, Event())) == "red"
+    assert color(cache.load(request, Event()).image) == "red"
     assert thumbnail.read_bytes().startswith(b"\x89PNG")
     archive(path, [("1.png", picture("blue")), ("other.txt", b"changed")])
     snapshot = index.refresh(request.source, Event())
     updated = covers.Request(snapshot.source, snapshot.catalog.folders[ROOT][0])
     assert updated.entry.id == request.entry.id and updated.key != request.key
-    assert color(cache.load(updated, Event())) == "blue"
+    assert color(cache.load(updated, Event()).image) == "blue"
 
 
 def test_bad_archive_retry_is_limited_and_refresh_retries(cached_source, monkeypatch):
@@ -186,12 +187,31 @@ def test_bad_archive_retry_is_limited_and_refresh_retries(cached_source, monkeyp
         return open_local(item)
 
     monkeypatch.setattr(covers, "_open_local_archive", track)
-    assert cache.load(request, Event()).isNull()
+    assert cache.load(request, Event()).image.isNull()
     miss = cache.path / (request.key + ".miss")
-    assert covers.CoverCache(cache.path).load(request, Event()).isNull()
+    assert covers.CoverCache(cache.path).load(request, Event()).image.isNull()
     assert calls == [request.key]
-    assert cache.load(request, Event(), retry_since=miss.stat().st_mtime_ns + 1).isNull()
+    assert cache.load(request, Event(), retry_since=miss.stat().st_mtime_ns + 1).image.isNull()
     assert calls == [request.key, request.key]
+
+
+def test_disk_miss_reports_original_deadline(cached_source, monkeypatch):
+    _, _, request, cache = cached_source
+    now = 0
+    monkeypatch.setattr(covers, "time_ns", lambda: now)
+    cache.path.mkdir()
+    miss = cache.path / (request.key + ".miss")
+    miss.touch()
+    os.utime(miss, (1_700_000_000, 1_700_000_000))
+    retry_at = miss.stat().st_mtime_ns + covers.RETRY_NS
+
+    now = retry_at - 1
+    result = cache.load(request, Event())
+    assert result.image.isNull()
+    assert result.retry_at_ns == retry_at
+
+    now = retry_at
+    assert color(cache.load(request, Event()).image) == "red"
 
 
 def test_cache_prunes_old_automatic_files(cached_source, monkeypatch):
@@ -204,7 +224,7 @@ def test_cache_prunes_old_automatic_files(cached_source, monkeypatch):
     outside_policy.write_bytes(b"do not touch")
     monkeypatch.setattr(covers, "CACHE_FILES", 1)
     monkeypatch.setattr(covers, "CACHE_PRUNE_BATCH", 1)
-    assert color(cache.load(request, Event())) == "red"
+    assert color(cache.load(request, Event()).image) == "red"
     assert not old.exists()
     assert outside_policy.read_bytes() == b"do not touch"
 
@@ -238,7 +258,7 @@ def test_verify_source_and_reject_unsafe_local_paths(cached_source, tmp_path, mo
 
     monkeypatch.setattr(covers, "extract", unexpected)
     try:
-        assert cache.load(request, Event()).isNull()
+        assert cache.load(request, Event()).image.isNull()
     finally:
         if alias is not None:
             alias.rmdir() if os.name == "nt" else alias.unlink()
@@ -257,7 +277,7 @@ def test_source_change_after_read_does_not_publish_cover(cached_source, monkeypa
         return image
 
     monkeypatch.setattr(covers, "extract", changes_after_extract)
-    assert cache.load(request, Event()).isNull()
+    assert cache.load(request, Event()).image.isNull()
     assert calls == ["red"]
     assert not cache.path.exists()
 
@@ -276,7 +296,7 @@ def test_archive_replaced_after_read_is_not_cached(cached_source, monkeypatch):
             archive(path, [("2.png", picture("blue")), ("additional.txt", b"new")])
 
     monkeypatch.setattr(covers, "_open_local_archive", replace_before_recheck)
-    assert cache.load(request, Event()).isNull()
+    assert cache.load(request, Event()).image.isNull()
     assert not cache.path.exists()
 
 
@@ -387,7 +407,7 @@ def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tm
         color = "lime" if request.entry.title == "Next" else "red"
         image = QImage(30, 45, QImage.Format.Format_RGB32)
         image.fill(QColor(color))
-        return image
+        return covers.CoverResult(image)
 
     monkeypatch.setattr(covers.CoverCache, "load", slow_load)
     win = MainWindow()
@@ -414,6 +434,51 @@ def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tm
         win.close()
 
 
+def test_cover_loader_retries_expired_miss_in_same_view(app, tmp_path, monkeypatch):
+    root = tmp_path / "Коллекция"
+    root.mkdir()
+    (root / "Issue.cbz").touch()
+    now = 10 * covers.RETRY_NS
+    deadline = now + covers.RETRY_NS // 2
+    calls = []
+
+    def load(self, request, cancelled, retry_since):
+        calls.append(retry_since)
+        retry_at = deadline if len(calls) == 1 else now + covers.RETRY_NS
+        return covers.CoverResult(QImage(), retry_at)
+
+    monkeypatch.setattr(comics_cover_loader, "time_ns", lambda: now)
+    monkeypatch.setattr(covers.CoverCache, "load", load)
+    win = MainWindow()
+    try:
+        tab = load_window(win, root, monkeypatch)
+        loader = tab.covers
+        wait_for(lambda: len(loader.misses) == 1 and not loader.timer.isActive())
+        shown = loader.cancelled
+        assert loader._on_screen(0)
+
+        def repaint():
+            for _ in range(3):
+                tab.grid.viewport().repaint()
+
+        now = deadline - 1
+        repaint()
+        assert calls == [0] and not loader.timer.isActive()
+
+        now = deadline
+        repaint()
+        wait_for(lambda: len(calls) == 2 and not loader.timer.isActive())
+        assert loader.cancelled is shown
+        repaint()
+        assert calls == [0, 0] and not loader.timer.isActive()
+
+        tab.refresh.click()
+        wait_for(lambda: len(calls) >= 3 and not tab.jobs and not loader.timer.isActive())
+        assert all(retry_since == now for retry_since in calls[2:])
+    finally:
+        win.close()
+
+
 def test_loader_prefetches_offscreen_covers_without_keeping_their_pixmaps(app, tmp_path, monkeypatch):
     root = tmp_path / "Продолжение"
     root.mkdir()
@@ -426,7 +491,7 @@ def test_loader_prefetches_offscreen_covers_without_keeping_their_pixmaps(app, t
         requested.add(request.entry.title)
         image = QImage(30, 45, QImage.Format.Format_RGB32)
         image.fill(QColor("red"))
-        return image
+        return covers.CoverResult(image)
 
     monkeypatch.setattr(covers.CoverCache, "load", load)
     win = MainWindow()

@@ -9,12 +9,12 @@ import re
 import stat
 import struct
 import tempfile
-import time
 import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from threading import Event, Lock
+from time import time_ns
 from xml.parsers import expat
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
@@ -41,7 +41,7 @@ MAX_THUMBNAIL_BYTES = MIB
 CACHE_BYTES = 256 * MIB
 CACHE_FILES = 12_000
 CACHE_PRUNE_BATCH = 64
-RETRY_SECONDS = 3600
+RETRY_NS = 3600 * 10**9
 
 END_RECORD = struct.Struct("<4s4H2LH")
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
@@ -56,6 +56,13 @@ CACHE_NAME = re.compile(r"[0-9a-f]{64}\.(?:png|miss)")
 
 class CoverUnavailable(ValueError):
     """The archive or a member cannot be safely used as a cover."""
+
+
+@dataclass(frozen=True)
+class CoverResult:
+    image: QImage
+    # Zero means no persisted miss deadline was available.
+    retry_at_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -342,7 +349,7 @@ class CoverCache:
                 if total > CACHE_BYTES or index >= CACHE_FILES:
                     path.unlink(missing_ok=True)
 
-    def _write(self, path: Path, image: QImage, cancelled: Event):
+    def _write(self, path: Path, image: QImage, cancelled: Event) -> int | None:
         self.path.mkdir(parents=True, exist_ok=True)
         if _is_link(self.path.lstat()):
             return
@@ -358,19 +365,22 @@ class CoverCache:
                 file.close()
                 if cancelled.is_set():
                     return
+                recorded = temporary.stat().st_mtime_ns if image.isNull() else None
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
         with self._lock:
             self._writes += 1
         self._prune()
+        return recorded
 
-    def load(self, request: Request, cancelled: Event, retry_since: int = 0) -> QImage:
+    def load(self, request: Request, cancelled: Event, retry_since: int = 0) -> CoverResult:
         key = request.key
         thumbnail = self.path / (key + ".png")
         miss = self.path / (key + ".miss")
+        unavailable = CoverResult(QImage())
         if cancelled.is_set():
-            return QImage()
+            return unavailable
         try:
             if self.path.is_dir() and not _is_link(self.path.lstat()):
                 self._prune()
@@ -380,38 +390,40 @@ class CoverCache:
                     if len(data) <= MAX_THUMBNAIL_BYTES:
                         image = _decode(data, cached=True)
                         if not image.isNull():
-                            return image
+                            return CoverResult(image)
                 if not miss.is_symlink() and miss.is_file():
                     recorded = miss.stat().st_mtime_ns
-                    if recorded >= retry_since and time.time_ns() - recorded < RETRY_SECONDS * 10**9:
-                        return QImage()
+                    retry_at = recorded + RETRY_NS
+                    if recorded >= retry_since and time_ns() < retry_at:
+                        return CoverResult(QImage(), retry_at)
         except OSError:
             pass
         try:
             if cancelled.is_set():
-                return QImage()
+                return unavailable
             with _open_local_archive(request) as stream:
                 info = os.fstat(stream.fileno())
                 image = extract(stream, info.st_size, cancelled)
                 if _fingerprint(info) != _fingerprint(os.fstat(stream.fileno())):
-                    return QImage()
+                    return unavailable
             if cancelled.is_set():
-                return QImage()
+                return unavailable
             if image.isNull():
                 if not _same_source(request.source):
-                    return QImage()
+                    return unavailable
             else:
                 # The original FD can remain valid after replacement of the path.
                 # Reopen without reading payload and compare the current file.
                 with _open_local_archive(request) as current:
                     if _fingerprint(info) != _fingerprint(os.fstat(current.fileno())):
-                        return QImage()
+                        return unavailable
             if cancelled.is_set():
-                return QImage()
+                return unavailable
         except ARCHIVE_ERRORS:
-            return QImage()
+            return unavailable
+        recorded = None
         try:
-            self._write(miss if image.isNull() else thumbnail, image, cancelled)
+            recorded = self._write(miss if image.isNull() else thumbnail, image, cancelled)
         except OSError:
             pass
-        return image
+        return CoverResult(image, recorded + RETRY_NS if recorded is not None else 0)
