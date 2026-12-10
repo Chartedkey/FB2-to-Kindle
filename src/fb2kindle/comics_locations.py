@@ -56,9 +56,6 @@ def _windows_volume_path(path: Path) -> str:
     open_directory.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     open_directory.restype = wintypes.HANDLE
-    final_path = kernel.GetFinalPathNameByHandleW
-    final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    final_path.restype = wintypes.DWORD
     close = kernel.CloseHandle
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
@@ -71,15 +68,24 @@ def _windows_volume_path(path: Path) -> str:
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        # VOLUME_NAME_GUID asks Windows for the normalized path on the actual volume.
-        size = final_path(handle, None, 0, 1)
-        if not size:
-            return ""
-        buffer = ctypes.create_unicode_buffer(size)
-        written = final_path(handle, buffer, size, 1)
-        return buffer.value if 0 < written < size else ""
+        return windows_handle_path(handle)
     finally:
         close(handle)
+
+
+def windows_handle_path(handle: int) -> str:
+    """Return the normalized GUID path of an open Windows handle."""
+    from ctypes import wintypes
+
+    final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    final_path.restype = wintypes.DWORD
+    size = final_path(handle, None, 0, 1)  # VOLUME_NAME_GUID
+    if not size:
+        return ""
+    buffer = ctypes.create_unicode_buffer(size)
+    written = final_path(handle, buffer, size, 1)
+    return buffer.value if 0 < written < size else ""
 
 
 def locate(root: str) -> Location:

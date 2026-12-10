@@ -9,15 +9,18 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListView, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .. import comics_catalog, comics_index, core
 from ..comics_catalog import Availability
 from .common import bold, button, card, muted
+from .comics_cover_loader import CoverLoader
 from .comics_sources import SourcesDialog, source_status
+
+COVER_ROLE = Qt.ItemDataRole.UserRole + 2
 
 
 @dataclass(frozen=True)
@@ -32,8 +35,10 @@ class Card:
 
 
 class CatalogModel(QAbstractListModel):
-    def __init__(self, view: QListView):
+    def __init__(self, view: QListView, covers: CoverLoader):
         super().__init__(view)
+        self.covers = covers
+        self.covers.changed.connect(self.cover_changed)
         self.entries: list[Card] = []
         self.folder_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
         self.issue_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
@@ -42,6 +47,11 @@ class CatalogModel(QAbstractListModel):
         self.beginResetModel()
         self.entries = entries
         self.endResetModel()
+
+    def cover_changed(self, row):
+        index = self.index(row, 0)
+        if index.isValid():
+            self.dataChanged.emit(index, index, [COVER_ROLE])
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.entries)
@@ -53,6 +63,8 @@ class CatalogModel(QAbstractListModel):
         entry = item.entry
         if role == Qt.ItemDataRole.DisplayRole:
             return entry.title
+        if role == COVER_ROLE:
+            return self.covers.pixmap(index.row())
         if role == Qt.ItemDataRole.DecorationRole:
             return self.folder_icon if entry.is_folder else self.issue_icon
         if role == Qt.ItemDataRole.UserRole:
@@ -71,6 +83,10 @@ class CatalogModel(QAbstractListModel):
 
 
 class CatalogCard(QStyledItemDelegate):
+    def __init__(self, view, covers):
+        super().__init__(view)
+        self.covers = covers
+
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing)
@@ -81,14 +97,27 @@ class CatalogCard(QStyledItemDelegate):
         painter.setBrush(QColor("#EEF5FC" if selected or hovered else "#FFFFFF"))
         painter.drawRoundedRect(bounds, 10, 10)
 
-        placeholder = bounds.adjusted(12, 12, -12, -44)
+        placeholder = QRect(0, 0, 130, 195)
+        placeholder.moveTopLeft(bounds.topLeft() + QPoint((bounds.width() - 130) // 2, 10))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#F1F2F4"))
         painter.drawRoundedRect(placeholder, 6, 6)
-        icon = index.data(Qt.ItemDataRole.DecorationRole)
-        size = 40
         center = placeholder.center()
-        icon.paint(painter, center.x() - size // 2, center.y() - size // 2, size, size)
+        cover = index.data(COVER_ROLE)
+        if cover is None:
+            icon = index.data(Qt.ItemDataRole.DecorationRole)
+            icon.paint(painter, center.x() - 20, center.y() - 20, 40, 40)
+            self.covers.prioritize(index.row())
+        else:
+            fit = cover.size().scaled(placeholder.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(QPoint(), QSize(max(1, fit.width()), max(1, fit.height())))
+            target.moveCenter(center)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            if not index.data(Qt.ItemDataRole.UserRole):
+                painter.setOpacity(0.65)
+            painter.drawPixmap(target, cover, cover.rect())
+            painter.restore()
 
         caption = index.data(Qt.ItemDataRole.UserRole + 1)
         title_bounds = bounds.adjusted(12, bounds.height() - 43, -12, -5)
@@ -106,7 +135,7 @@ class CatalogCard(QStyledItemDelegate):
         painter.restore()
 
     def sizeHint(self, option, index):
-        return QSize(166, 157)
+        return QSize(166, 255)
 
 
 def _index_task(operation, cancelled, result):
@@ -168,9 +197,10 @@ class ComicsTab(QWidget):
         self.grid.setSpacing(6)
         self.grid.setMouseTracking(True)
         self.grid.setStyleSheet("background: transparent; border: 0; outline: 0;")
-        self.model = CatalogModel(self.grid)
+        self.covers = CoverLoader(self.grid)
+        self.model = CatalogModel(self.grid, self.covers)
         self.grid.setModel(self.model)
-        self.grid.setItemDelegate(CatalogCard(self.grid))
+        self.grid.setItemDelegate(CatalogCard(self.grid, self.covers))
         self.grid.clicked.connect(self._open)
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.grid)
@@ -229,7 +259,12 @@ class ComicsTab(QWidget):
                 del self.jobs[source_id]
         self._submit(source_id, lambda index, cancelled: [
             index.set_active(source_id, active, cancelled)
-        ], "enable" if active else "manage")
+        ], "enable" if active else "disable")
+        if not active:
+            self.covers.reset(self.model.entries, self._disabling_sources())
+
+    def _disabling_sources(self):
+        return {source_id for source_id, job in self.jobs.items() if job[2] == "disable"}
 
     def confirm_source(self, source_id):
         self._submit(source_id, lambda index, cancelled: [index.confirm(source_id, cancelled)], "confirm")
@@ -238,6 +273,7 @@ class ComicsTab(QWidget):
         self.error = ""
         for snapshot in self.snapshots.values():
             if snapshot.source.active:
+                self.covers.retry(snapshot.source.id)
                 self.refresh_source(snapshot.source.id, start=False)
         self._dispatch_scans()
 
@@ -245,6 +281,7 @@ class ComicsTab(QWidget):
         if source_id not in self.jobs and source_id not in self.scan_queue:
             self.scan_queue.append(source_id)
         if start:
+            self.covers.retry(source_id)
             self.error = ""
             self._dispatch_scans()
 
@@ -306,6 +343,7 @@ class ComicsTab(QWidget):
             self.poll.stop()
 
     def shutdown(self):
+        self.covers.shutdown()
         for _, cancelled, _ in self.jobs.values():
             cancelled.set()
         self.poll.stop()
@@ -360,6 +398,7 @@ class ComicsTab(QWidget):
             cards.sort(key=lambda item: (comics_catalog.sort_key(item.entry), item.source.name.casefold(),
                                         item.source.root))
             parts = []
+        self.covers.reset(cards, self._disabling_sources())
         self.model.replace(cards)
         self.grid.scrollToTop()
 
