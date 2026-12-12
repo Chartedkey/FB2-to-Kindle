@@ -32,6 +32,7 @@ class CoverLoader(QObject):
         self.folder_covers = FolderCovers(self.cache, self.user_covers)
         self.slots = BoundedSemaphore(MAX_WORKERS)
         self.editing = False
+        self.metadata_waiting = False
         self.timer = QTimer(self, interval=35)
         self.timer.timeout.connect(self._pump)
         self.rows = []
@@ -157,7 +158,7 @@ class CoverLoader(QObject):
                 self.changed.emit(row)
 
         if self.view.isVisible() and not self.editing:
-            while len(self.pending) < MAX_WORKERS:
+            while len(self.pending) < MAX_WORKERS - int(self.metadata_waiting):
                 if not self.slots.acquire(blocking=False):
                     break
                 next_cover = self._next()
@@ -182,6 +183,9 @@ class CoverLoader(QObject):
         self.results.put((key, result))
 
     def start_preview(self, task):
+        return self.start_worker(task)
+
+    def start_worker(self, task):
         return not self.closed and self.slots.acquire(blocking=False) and self._launch(task)
 
     def _launch(self, task, *args):

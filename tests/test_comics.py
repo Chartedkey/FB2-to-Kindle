@@ -304,7 +304,7 @@ def test_index_migrates_once_and_preserves_catalog_and_file_metadata(indexed):
     assert changed.id == entry.id
     assert (changed.size, changed.modified_ns) == (len(b"updated content"), issue.stat().st_mtime_ns)
     with sqlite3.connect(index.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("SELECT COUNT(*) FROM sources").fetchone() == (1,)
         assert db.execute("SELECT COUNT(*) FROM entries").fetchone() == (3,)
 
@@ -580,6 +580,7 @@ def test_replacing_initial_load_during_database_creation(indexed, monkeypatch, t
 
 def use_legacy_schema(index, version):
     with sqlite3.connect(index.path) as db:
+        db.execute("DROP TABLE comicinfo")
         for column in ("name", "kind", "resolved_key", "volume_path", "identity_key", "verification"):
             db.execute(f"ALTER TABLE sources DROP COLUMN {column}")
         db.execute("CREATE UNIQUE INDEX one_active_source ON sources(active) WHERE active=1")

@@ -19,6 +19,8 @@ from ..comics_catalog import Availability
 from .common import bold, button, card, muted
 from .comics_cover_loader import CoverLoader
 from .comics_folder_cover_dialog import FolderCoverDialog
+from .comics_issue_details import IssueDetails
+from .comics_metadata_loader import MetadataLoader
 from .comics_sources import SourcesDialog, source_status
 
 COVER_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -34,6 +36,8 @@ class Card:
 
     @property
     def title(self) -> str:
+        if self.catalog and not self.entry.is_folder:
+            return self.catalog.metadata_titles.get(self.entry.id, self.entry.title)
         return self.entry.title
 
 
@@ -43,13 +47,21 @@ class CatalogModel(QAbstractListModel):
         self.covers = covers
         self.covers.changed.connect(self.cover_changed)
         self.entries: list[Card] = []
+        self.rows_by_id = {}
         self.folder_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
         self.issue_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
 
     def replace(self, entries: list[Card]):
         self.beginResetModel()
         self.entries = entries
+        self.rows_by_id = {card.entry.id: row for row, card in enumerate(entries)}
         self.endResetModel()
+
+    def metadata_changed(self, entry_id):
+        row = self.rows_by_id.get(entry_id)
+        if row is not None:
+            index = self.index(row, 0)
+            self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole])
 
     def cover_changed(self, row):
         index = self.index(row, 0)
@@ -65,7 +77,7 @@ class CatalogModel(QAbstractListModel):
         item = self.entries[index.row()]
         entry = item.entry
         if role == Qt.ItemDataRole.DisplayRole:
-            return entry.title
+            return item.title
         if role == COVER_ROLE:
             return self.covers.pixmap(index.row())
         if role == FOLDER_ROLE:
@@ -79,20 +91,22 @@ class CatalogModel(QAbstractListModel):
         if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleDescriptionRole):
             title = entry.path.name if not item.caption else f"{entry.path.name} · {item.caption}"
             if entry.availability is Availability.ABSENT:
-                return f"{title} — отсутствие подтверждено"
+                title += " — отсутствие подтверждено"
             if entry.availability is Availability.LAST_KNOWN:
                 last = "подтверждалось наличие" if entry.last_known_present else "подтверждалось отсутствие"
-                return f"{title} — состояние не проверено. Последняя проверка: {last}."
-            return title
+                title += f" — состояние не проверено. Последняя проверка: {last}."
+            return title if role == Qt.ItemDataRole.AccessibleDescriptionRole else f"<qt>{escape(title)}</qt>"
         return None
 
 
 class CatalogCard(QStyledItemDelegate):
-    def __init__(self, view, covers):
+    def __init__(self, view, covers, metadata):
         super().__init__(view)
         self.covers = covers
+        self.metadata = metadata
 
     def paint(self, painter, option, index):
+        self.metadata.prioritize(index.row())
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing)
         bounds = option.rect.adjusted(0, 0, -1, -1)
@@ -170,6 +184,7 @@ class ComicsTab(QWidget):
         self.scan_queue: deque[str] = deque()
         self.dialog: SourcesDialog | None = None
         self.cover_dialog: FolderCoverDialog | None = None
+        self.issue_dialog: IssueDetails | None = None
         self.poll = QTimer(self, interval=40)
         self.poll.timeout.connect(self._receive)
 
@@ -209,12 +224,14 @@ class ComicsTab(QWidget):
         self.grid.setMouseTracking(True)
         self.grid.setStyleSheet("background: transparent; border: 0; outline: 0;")
         self.covers = CoverLoader(self.grid)
+        self.metadata = MetadataLoader(self.grid, self.covers)
+        self.metadata.changed.connect(self._metadata_changed)
         self.model = CatalogModel(self.grid, self.covers)
         self.grid.setModel(self.model)
-        self.grid.setItemDelegate(CatalogCard(self.grid, self.covers))
+        self.grid.setItemDelegate(CatalogCard(self.grid, self.covers, self.metadata))
         self.grid.clicked.connect(self._open)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.grid.customContextMenuRequested.connect(self._cover_menu)
+        self.grid.customContextMenuRequested.connect(self._card_menu)
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.grid)
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -246,15 +263,43 @@ class ComicsTab(QWidget):
         self.dialog.show()
         self.dialog.raise_()
 
-    def _cover_menu(self, point):
+    def _card_menu(self, point):
         index = self.grid.indexAt(point)
-        if index.isValid() and index.data(FOLDER_ROLE):
-            folder = self.model.entries[index.row()]
-            if folder.entry.id and folder.source.id not in self._disabling_sources():
-                menu = QMenu(self.grid)
-                change = menu.addAction("Изменить обложку")
-                if menu.exec(self.grid.viewport().mapToGlobal(point)) == change:
-                    self._edit_cover(folder)
+        if not index.isValid():
+            return
+        card = self.model.entries[index.row()]
+        if not card.entry.id or card.source.id in self._disabling_sources():
+            return
+        menu = QMenu(self.grid)
+        label = "Изменить обложку" if card.entry.is_folder else "Сведения о выпуске"
+        action = menu.addAction(label)
+        if menu.exec(self.grid.viewport().mapToGlobal(point)) == action:
+            if card.entry.is_folder:
+                self._edit_cover(card)
+            else:
+                self._show_issue(card)
+
+    def _show_issue(self, card):
+        self.issue_dialog = IssueDetails(self, self.metadata.store, card)
+        try:
+            self.issue_dialog.exec()
+        finally:
+            self.issue_dialog.deleteLater()
+            self.issue_dialog = None
+
+    def _metadata_changed(self, source, entry_id, title):
+        snapshot = self.snapshots.get(source.id)
+        if (snapshot is None or not snapshot.source.active or source.id in self._disabling_sources()
+                or snapshot.source.scanned_at_ns != source.scanned_at_ns
+                or snapshot.source.verification != source.verification):
+            return
+        if title:
+            snapshot.catalog.metadata_titles[entry_id] = title
+        else:
+            snapshot.catalog.metadata_titles.pop(entry_id, None)
+        self.model.metadata_changed(entry_id)
+        if self.issue_dialog and self.issue_dialog.card.entry.id == entry_id:
+            self.issue_dialog.read()
 
     def _edit_cover(self, folder):
         snapshot = self.snapshots.get(folder.source.id)
@@ -344,6 +389,8 @@ class ComicsTab(QWidget):
             self.error = ""
         result, cancelled = SimpleQueue(), Event()
         self.jobs[key] = (result, cancelled, kind)
+        if kind in ("scan", "disable"):
+            self._schedule_metadata()
         try:
             Thread(target=_index_task, args=(operation, cancelled, result), daemon=True).start()
         except RuntimeError as error:
@@ -367,6 +414,8 @@ class ComicsTab(QWidget):
                     source = snapshot.source
                     if self.cover_dialog and self.cover_dialog.card.source.id == source.id:
                         self.cover_dialog.reject()
+                    if self.issue_dialog and self.issue_dialog.card.source.id == source.id:
+                        self.issue_dialog.reject()
                     self.snapshots[source.id] = snapshot
                     if source.active and (kind in ("add", "enable", "confirm") or
                                           kind == "load" and source.scan_result == "never"):
@@ -386,6 +435,9 @@ class ComicsTab(QWidget):
     def shutdown(self):
         if self.cover_dialog:
             self.cover_dialog.reject()
+        if self.issue_dialog:
+            self.issue_dialog.reject()
+        self.metadata.shutdown()
         self.covers.shutdown()
         for _, cancelled, _ in self.jobs.values():
             cancelled.set()
@@ -443,6 +495,7 @@ class ComicsTab(QWidget):
             parts = []
         self.covers.reset(cards, self._disabling_sources())
         self.model.replace(cards)
+        self._schedule_metadata()
         self.grid.scrollToTop()
 
         labels = ["Каталог", *(escape(part) for part in parts)]
@@ -451,6 +504,12 @@ class ComicsTab(QWidget):
         self.breadcrumbs.setText(" &nbsp;›&nbsp; ".join([*links, labels[-1]]))
         self.breadcrumbs.setToolTip(f"<qt>{escape(str(Path(snapshot.source.root) / self.folder))}</qt>" if snapshot else "")
         self._update_status()
+
+    def _schedule_metadata(self):
+        blocked = {key for key, job in self.jobs.items() if job[2] in ("scan", "disable")}
+        eligible = any(snapshot.source.active and snapshot.source.verification == "verified"
+                       and source_id not in blocked for source_id, snapshot in self.snapshots.items())
+        self.metadata.reset(self.model.entries, blocked, eligible)
 
     def _update_status(self):
         active = [item.source for item in self.snapshots.values() if item.source.active]

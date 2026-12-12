@@ -45,6 +45,7 @@ class Catalog:
     inaccessible: set[Path] = field(default_factory=set)
     completed_folders: set[Path] = field(default_factory=set)
     root_accessible: bool = False
+    metadata_titles: dict[str, str] = field(default_factory=dict)
 
 
 def sort_key(entry: Entry):
