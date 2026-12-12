@@ -3,164 +3,25 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
-from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QListView, QMenu, QStyle,
-                               QStyledItemDelegate, QVBoxLayout, QWidget)
+from PySide6.QtCore import QModelIndex, QPoint, QPersistentModelIndex, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel,
+                               QListView, QMenu, QVBoxLayout, QWidget)
 
 from .. import comics_catalog, comics_index, core
 from ..comics_catalog import Availability
-from .common import bold, button, card, muted
+from .common import bold, button, muted
+from .comics_catalog_view import COVER_ROLE, Card, CatalogCard, CatalogModel, CatalogView, issues_label, quantity
 from .comics_cover_loader import CoverLoader
 from .comics_folder_cover_dialog import FolderCoverDialog
 from .comics_issue_details import IssueDetails
 from .comics_metadata_loader import MetadataLoader
 from .comics_sources import SourcesDialog, source_status
-
-COVER_ROLE = Qt.ItemDataRole.UserRole + 2
-FOLDER_ROLE = Qt.ItemDataRole.UserRole + 3
-
-
-@dataclass(frozen=True)
-class Card:
-    entry: comics_catalog.Entry
-    source: comics_index.Source
-    caption: str = ""
-    catalog: comics_catalog.Catalog | None = None
-
-    @property
-    def title(self) -> str:
-        if self.catalog and not self.entry.is_folder:
-            return self.catalog.metadata_titles.get(self.entry.id, self.entry.title)
-        return self.entry.title
-
-
-class CatalogModel(QAbstractListModel):
-    def __init__(self, view: QListView, covers: CoverLoader):
-        super().__init__(view)
-        self.covers = covers
-        self.covers.changed.connect(self.cover_changed)
-        self.entries: list[Card] = []
-        self.rows_by_id = {}
-        self.folder_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
-        self.issue_icon = view.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
-
-    def replace(self, entries: list[Card]):
-        self.beginResetModel()
-        self.entries = entries
-        self.rows_by_id = {card.entry.id: row for row, card in enumerate(entries)}
-        self.endResetModel()
-
-    def metadata_changed(self, entry_id):
-        row = self.rows_by_id.get(entry_id)
-        if row is not None:
-            index = self.index(row, 0)
-            self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole])
-
-    def cover_changed(self, row):
-        index = self.index(row, 0)
-        if index.isValid():
-            self.dataChanged.emit(index, index, [COVER_ROLE])
-
-    def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.entries)
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
-            return None
-        item = self.entries[index.row()]
-        entry = item.entry
-        if role == Qt.ItemDataRole.DisplayRole:
-            return item.title
-        if role == COVER_ROLE:
-            return self.covers.pixmap(index.row())
-        if role == FOLDER_ROLE:
-            return entry.is_folder
-        if role == Qt.ItemDataRole.DecorationRole:
-            return self.folder_icon if entry.is_folder else self.issue_icon
-        if role == Qt.ItemDataRole.UserRole:
-            return entry.available
-        if role == Qt.ItemDataRole.UserRole + 1:
-            return item.caption
-        if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleDescriptionRole):
-            title = entry.path.name if not item.caption else f"{entry.path.name} · {item.caption}"
-            if entry.availability is Availability.ABSENT:
-                title += " — отсутствие подтверждено"
-            if entry.availability is Availability.LAST_KNOWN:
-                last = "подтверждалось наличие" if entry.last_known_present else "подтверждалось отсутствие"
-                title += f" — состояние не проверено. Последняя проверка: {last}."
-            return title if role == Qt.ItemDataRole.AccessibleDescriptionRole else f"<qt>{escape(title)}</qt>"
-        return None
-
-
-class CatalogCard(QStyledItemDelegate):
-    def __init__(self, view, covers, metadata):
-        super().__init__(view)
-        self.covers = covers
-        self.metadata = metadata
-
-    def paint(self, painter, option, index):
-        self.metadata.prioritize(index.row())
-        painter.save()
-        painter.setRenderHint(painter.RenderHint.Antialiasing)
-        bounds = option.rect.adjusted(0, 0, -1, -1)
-        selected = option.state & QStyle.StateFlag.State_Selected
-        hovered = option.state & QStyle.StateFlag.State_MouseOver
-        painter.setPen(QColor("#005FB8" if selected else "#E5E5E5"))
-        painter.setBrush(QColor("#EEF5FC" if selected or hovered else "#FFFFFF"))
-        painter.drawRoundedRect(bounds, 10, 10)
-
-        placeholder = QRect(0, 0, 130, 195)
-        placeholder.moveTopLeft(bounds.topLeft() + QPoint((bounds.width() - 130) // 2, 10))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#F1F2F4"))
-        painter.drawRoundedRect(placeholder, 6, 6)
-        center = placeholder.center()
-        cover = index.data(COVER_ROLE)
-        if cover is None:
-            icon = index.data(Qt.ItemDataRole.DecorationRole)
-            icon.paint(painter, center.x() - 20, center.y() - 20, 40, 40)
-            self.covers.prioritize(index.row())
-        else:
-            fit = cover.size().scaled(placeholder.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            target = QRect(QPoint(), QSize(max(1, fit.width()), max(1, fit.height())))
-            target.moveCenter(center)
-            painter.save()
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            if not index.data(Qt.ItemDataRole.UserRole):
-                painter.setOpacity(0.65)
-            painter.drawPixmap(target, cover, cover.rect())
-            painter.restore()
-            if index.data(FOLDER_ROLE):
-                icon = index.data(Qt.ItemDataRole.DecorationRole)
-                painter.setBrush(QColor("#FFFFFF"))
-                painter.drawRoundedRect(QRect(placeholder.left() + 4, placeholder.top() + 4, 25, 23), 4, 4)
-                icon.paint(painter, placeholder.left() + 7, placeholder.top() + 6, 19, 19)
-
-        caption = index.data(Qt.ItemDataRole.UserRole + 1)
-        title_bounds = bounds.adjusted(12, bounds.height() - 43, -12, -5)
-        if caption:
-            title_bounds.setHeight(21)
-        title = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideRight, title_bounds.width())
-        painter.setFont(option.font)
-        painter.setPen(QColor("#1B1B1B" if index.data(Qt.ItemDataRole.UserRole) else "#6A6A6A"))
-        painter.drawText(title_bounds, Qt.AlignmentFlag.AlignCenter, title)
-        if caption:
-            painter.setPen(QColor("#5F5F5F"))
-            detail = title_bounds.translated(0, 19)
-            caption = option.fontMetrics.elidedText(caption, Qt.TextElideMode.ElideRight, detail.width())
-            painter.drawText(detail, Qt.AlignmentFlag.AlignCenter, caption)
-        painter.restore()
-
-    def sizeHint(self, option, index):
-        return QSize(166, 255)
-
 
 def _index_task(operation, cancelled, result):
     try:
@@ -173,7 +34,17 @@ def _index_task(operation, cancelled, result):
 class ComicsTab(QWidget):
     def __init__(self, settings: core.Settings):
         super().__init__()
-        self.setObjectName("page")
+        self.setObjectName("comicsCatalog")
+        self.setStyleSheet("""
+            QWidget#comicsCatalog { background: #F3F3F3; }
+            QLabel#comicsTitle { color: #1C2733; font-size: 23px; font-weight: 600; }
+            QLabel#comicsEmptyTitle { color: #1C2733; font-size: 19px; font-weight: 600; }
+            QPushButton[viewSwitch="true"] { min-width: 62px; padding: 5px 9px; }
+            QPushButton[viewSwitch="true"]:checked {
+                background: #E8F2FC; color: #005FB8; border: 1px solid #91B9DE; font-weight: 600;
+            }
+            QWidget#comicsEmpty { background: #FFFFFF; border: 1px solid #E1E5EA; border-radius: 12px; }
+        """)
         self.settings = settings
         self.folder = comics_catalog.ROOT
         self.source_id: str | None = None
@@ -189,8 +60,27 @@ class ComicsTab(QWidget):
         self.poll.timeout.connect(self._receive)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        names = QVBoxLayout()
+        names.setSpacing(3)
+        heading = bold("Комиксы и манга")
+        heading.setObjectName("comicsTitle")
+        heading.setAccessibleName("Комиксы и манга")
+        names.addWidget(heading)
+        self.summary = muted()
+        self.summary.setWordWrap(True)
+        names.addWidget(self.summary)
+        header.addLayout(names, 1)
+        self.add = button("Добавить папку", primary=True, slot=self.choose_folder)
+        self.refresh = button("Обновить все", slot=self._start_scan)
+        self.folders = button("Папки", slot=self.show_sources)
+        for control in (self.add, self.refresh, self.folders):
+            header.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(header)
+
         self.toolbar = QWidget()
         actions = QHBoxLayout(self.toolbar)
         actions.setContentsMargins(0, 0, 0, 0)
@@ -202,10 +92,15 @@ class ComicsTab(QWidget):
         self.breadcrumbs.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.breadcrumbs.linkActivated.connect(self._follow_breadcrumb)
         actions.addWidget(self.breadcrumbs, 1)
-        self.refresh = button("Обновить все", slot=self._start_scan)
-        actions.addWidget(self.refresh)
-        self.folders = button("Папки", slot=self.show_sources)
-        actions.addWidget(self.folders)
+        self.view_modes = QButtonGroup(self)
+        self.tiles = button("Плитка", slot=lambda: self._set_view_mode(QListView.ViewMode.IconMode))
+        self.list_mode = button("Список", slot=lambda: self._set_view_mode(QListView.ViewMode.ListMode))
+        for control in (self.tiles, self.list_mode):
+            control.setProperty("viewSwitch", True)
+            control.setCheckable(True)
+            self.view_modes.addButton(control)
+            actions.addWidget(control)
+        self.tiles.setChecked(True)
         layout.addWidget(self.toolbar)
 
         self.message = muted()
@@ -213,13 +108,14 @@ class ComicsTab(QWidget):
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
 
-        self.grid = QListView()
+        self.grid = CatalogView()
         self.grid.setAccessibleName("Папки и выпуски")
         self.grid.setViewMode(QListView.ViewMode.IconMode)
         self.grid.setMovement(QListView.Movement.Static)
         self.grid.setResizeMode(QListView.ResizeMode.Adjust)
         self.grid.setLayoutMode(QListView.LayoutMode.Batched)
         self.grid.setUniformItemSizes(True)
+        self.grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.grid.setSpacing(6)
         self.grid.setMouseTracking(True)
         self.grid.setStyleSheet("background: transparent; border: 0; outline: 0;")
@@ -238,18 +134,46 @@ class ComicsTab(QWidget):
             shortcut.activated.connect(lambda: self._open(self.grid.currentIndex()))
         layout.addWidget(self.grid, 1)
 
-        self.empty = card()
+        self.empty = QWidget()
+        self.empty.setObjectName("comicsEmpty")
         empty_layout = QVBoxLayout(self.empty)
-        empty_layout.setSpacing(12)
+        empty_layout.setSpacing(10)
         empty_layout.addStretch()
-        empty_layout.addWidget(bold("Добавьте папку с комиксами", 18), 0, Qt.AlignmentFlag.AlignHCenter)
-        empty_layout.addWidget(muted("Каталог покажет файлы CBZ из папки и её подпапок."),
-                               0, Qt.AlignmentFlag.AlignHCenter)
-        self.add = button("Добавить папку", primary=True, slot=self.choose_folder)
-        empty_layout.addWidget(self.add, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_heading = bold("Добавьте папку с комиксами")
+        empty_heading.setObjectName("comicsEmptyTitle")
+        for label in (empty_heading,
+                      muted("Здесь появятся выпуски CBZ и вложенные коллекции."),
+                      muted("Исходные файлы останутся на своих местах.")):
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addStretch()
         layout.addWidget(self.empty, 1)
         self._show_folder()
+
+    def _set_view_mode(self, mode):
+        if self.grid.viewMode() == mode:
+            return
+        bar = self.grid.verticalScrollBar()
+        at_start = bar.value() == bar.minimum()
+        selected = self.grid.currentIndex()
+        anchor = selected if self.grid.visualRect(selected).intersects(self.grid.viewport().rect()) else None
+        if anchor is None and not at_start:
+            for y in (1, 8, 24, 48, 80):
+                candidate = self.grid.indexAt(QPoint(self.grid.spacing() + 2, y))
+                if self.model.card_row(candidate) is not None:
+                    anchor = candidate
+                    break
+        anchor = QPersistentModelIndex(anchor) if anchor is not None else QPersistentModelIndex()
+        tile = mode == QListView.ViewMode.IconMode
+        self.grid.setViewMode(mode)
+        self.grid.setFlow(QListView.Flow.LeftToRight if tile else QListView.Flow.TopToBottom)
+        self.grid.setWrapping(tile)
+        self.grid.doItemsLayout()
+        if at_start:
+            self.grid.scrollToTop()
+        elif anchor.isValid():
+            self.grid.scrollTo(QModelIndex(anchor), QAbstractItemView.ScrollHint.PositionAtTop)
 
     def ensure_loaded(self):
         if not self.loaded and None not in self.jobs:
@@ -267,17 +191,16 @@ class ComicsTab(QWidget):
         index = self.grid.indexAt(point)
         if not index.isValid():
             return
-        card = self.model.entries[index.row()]
-        if not card.entry.id or card.source.id in self._disabling_sources():
+        card = self.model.card(index)
+        if card is None or not card.entry.id or card.source.id in self._disabling_sources():
             return
         menu = QMenu(self.grid)
-        label = "Изменить обложку" if card.entry.is_folder else "Сведения о выпуске"
-        action = menu.addAction(label)
-        if menu.exec(self.grid.viewport().mapToGlobal(point)) == action:
-            if card.entry.is_folder:
-                self._edit_cover(card)
-            else:
-                self._show_issue(card)
+        if card.entry.is_folder:
+            menu.addAction("Изменить обложку", lambda: self._edit_cover(card))
+        else:
+            menu.addAction("Сведения о выпуске", lambda: self._show_issue(card))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.grid.viewport().mapToGlobal(point))
 
     def _show_issue(self, card):
         self.issue_dialog = IssueDetails(self, self.metadata.store, card)
@@ -287,17 +210,14 @@ class ComicsTab(QWidget):
             self.issue_dialog.deleteLater()
             self.issue_dialog = None
 
-    def _metadata_changed(self, source, entry_id, title):
+    def _metadata_changed(self, source, entry_id, path, title, facts):
         snapshot = self.snapshots.get(source.id)
         if (snapshot is None or not snapshot.source.active or source.id in self._disabling_sources()
                 or snapshot.source.scanned_at_ns != source.scanned_at_ns
                 or snapshot.source.verification != source.verification):
             return
-        if title:
-            snapshot.catalog.metadata_titles[entry_id] = title
-        else:
-            snapshot.catalog.metadata_titles.pop(entry_id, None)
-        self.model.metadata_changed(entry_id)
+        parents = snapshot.catalog.apply_metadata(entry_id, path, title, facts)
+        self.model.metadata_changed(source.id, entry_id, parents)
         if self.issue_dialog and self.issue_dialog.card.entry.id == entry_id:
             self.issue_dialog.read()
 
@@ -446,11 +366,10 @@ class ComicsTab(QWidget):
         self.scan_queue.clear()
 
     def _open(self, index):
-        if index.isValid():
-            item = self.model.entries[index.row()]
-            if item.entry.is_folder:
-                self.source_id, self.folder = item.source.id, item.entry.path
-                self._show_folder()
+        item = self.model.card(index)
+        if item and item.entry.is_folder:
+            self.source_id, self.folder = item.source.id, item.entry.path
+            self._show_folder()
 
     def _go_back(self):
         self.folder = self.folder.parent
@@ -472,6 +391,7 @@ class ComicsTab(QWidget):
         active = [item for item in self.snapshots.values() if item.source.active]
         self.empty.setVisible(not active)
         self.grid.setVisible(bool(active))
+        self.toolbar.setVisible(bool(active))
         self.back.setEnabled(snapshot is not None)
         if snapshot:
             while self.folder not in snapshot.catalog.folders and self.folder != comics_catalog.ROOT:
@@ -495,6 +415,7 @@ class ComicsTab(QWidget):
             parts = []
         self.covers.reset(cards, self._disabling_sources())
         self.model.replace(cards)
+        self.grid.setUniformItemSizes(not self.model.sections)
         self._schedule_metadata()
         self.grid.scrollToTop()
 
@@ -503,7 +424,19 @@ class ComicsTab(QWidget):
                  for depth, label in enumerate(labels[:-1])]
         self.breadcrumbs.setText(" &nbsp;›&nbsp; ".join([*links, labels[-1]]))
         self.breadcrumbs.setToolTip(f"<qt>{escape(str(Path(snapshot.source.root) / self.folder))}</qt>" if snapshot else "")
+        self._show_summary(active, snapshot)
         self._update_status()
+
+    def _show_summary(self, active, snapshot):
+        scoped = [(snapshot, self.folder)] if snapshot else [(item, comics_catalog.ROOT) for item in active]
+        summaries = [item.catalog.summaries.get(path) for item, path in scoped]
+        collections = sum(card.entry.is_folder and card.entry.last_known_present
+                          and card.entry.availability is not Availability.ABSENT for card in self.model.entries)
+        issues = sum(summary.issues for summary in summaries if summary)
+        saved = any(item.source.verification != "verified" or item.source.scan_result == "unavailable"
+                    for item, _ in scoped) or any(summary.unverified for summary in summaries if summary)
+        count = " · ".join((quantity(collections, ("коллекция", "коллекции", "коллекций")), issues_label(issues)))
+        self.summary.setText(count + (" · по сохранённым данным" if saved else ""))
 
     def _schedule_metadata(self):
         blocked = {key for key, job in self.jobs.items() if job[2] in ("scan", "disable")}

@@ -7,6 +7,7 @@ from threading import Event
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .. import core
+from ..comics_catalog import ReleaseFacts
 from ..comics_metadata_store import BATCH_SIZE, MetadataStore
 
 VISIBLE_LIMIT = 128
@@ -16,7 +17,7 @@ POLL_MS = 35
 
 
 class MetadataLoader(QObject):
-    changed = Signal(object, str, str)
+    changed = Signal(object, str, object, str, object)
 
     def __init__(self, view, covers):
         super().__init__(view)
@@ -100,8 +101,8 @@ class MetadataLoader(QObject):
             except Empty:
                 return
             self.pending = False
-            for source, entry_id, title in updates:
-                self.changed.emit(source, entry_id, title)
+            for update in updates:
+                self.changed.emit(*update)
             if not operation.is_set():
                 if position is None:
                     self.after = 0
@@ -147,7 +148,8 @@ class MetadataLoader(QObject):
                     result = self.store.process(job, cancelled)
                     if result is not None:
                         source, entry = job.request.source, job.request.entry
-                        updates.append((source, entry.id, result.fields.get("Title", "")))
+                        updates.append((source, entry.id, entry.path, result.fields.get("Title", ""),
+                                        ReleaseFacts.from_fields(result.fields)))
             except Exception:
                 # The catalog and converter remain usable while this index is unavailable.
                 position = None

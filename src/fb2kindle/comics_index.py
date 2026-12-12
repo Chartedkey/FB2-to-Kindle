@@ -358,7 +358,11 @@ class ComicsIndex:
         if not source.active:
             return Snapshot(source, catalog)
         for record in db.execute("""
-                SELECT e.*, m.title AS metadata_title FROM entries e
+                SELECT e.*, m.title AS metadata_title,
+                       json_extract(m.fields, '$.Number') AS metadata_number,
+                       CASE WHEN json_extract(m.fields, '$.LanguageISO.status')='declared'
+                           THEN json_extract(m.fields, '$.LanguageISO.code') END AS metadata_language
+                FROM entries e
                 LEFT JOIN comicinfo m ON m.entry_id=e.id AND m.state='ok'
                     AND m.result_size=e.size_bytes AND m.result_mtime_ns=e.modified_ns AND m.result_parser=?
                 WHERE e.source_id=?
@@ -375,11 +379,15 @@ class ComicsIndex:
                           availability, present)
             if record["metadata_title"] and present:
                 catalog.metadata_titles[entry.id] = record["metadata_title"]
+            if present and (record["metadata_number"] or record["metadata_language"]):
+                catalog.release_facts[entry.id] = comics_catalog.ReleaseFacts(
+                    record["metadata_number"] or "", record["metadata_language"] or "")
             catalog.folders.setdefault(path.parent, []).append(entry)
             if is_folder:
                 catalog.folders.setdefault(path, [])
         for entries in catalog.folders.values():
             entries.sort(key=sort_key)
+        catalog.summarize()
         return Snapshot(source, catalog)
 
     def refresh(self, source: Source, cancelled: Event) -> Snapshot:

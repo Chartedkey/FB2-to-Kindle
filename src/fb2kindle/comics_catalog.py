@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -39,6 +40,28 @@ class Entry:
         return self.path.name if self.is_folder else self.path.stem
 
 
+@dataclass(frozen=True)
+class ReleaseFacts:
+    number: str = ""
+    language: str = ""
+
+    @classmethod
+    def from_fields(cls, fields):
+        language = fields.get("LanguageISO", {})
+        return cls(fields.get("Number", ""), language.get("code", "") if language.get("status") == "declared" else "")
+
+    @property
+    def primary_language(self):
+        return self.language.partition("-")[0]
+
+
+@dataclass
+class FolderSummary:
+    issues: int = 0
+    unverified: int = 0
+    languages: Counter = field(default_factory=Counter)
+
+
 @dataclass
 class Catalog:
     folders: dict[Path, list[Entry]] = field(default_factory=dict)
@@ -46,6 +69,57 @@ class Catalog:
     completed_folders: set[Path] = field(default_factory=set)
     root_accessible: bool = False
     metadata_titles: dict[str, str] = field(default_factory=dict)
+    release_facts: dict[str, ReleaseFacts] = field(default_factory=dict)
+    summaries: dict[Path, FolderSummary] = field(default_factory=dict, compare=False)
+
+    def summarize(self):
+        """Build summaries once per snapshot, summing disjoint child trees."""
+        self.summaries = {path: FolderSummary() for path in self.folders}
+        seen = set()
+        for path, entries in self.folders.items():
+            summary = self.summaries[path]
+            for entry in entries:
+                if entry.is_folder or not entry.last_known_present or entry.availability is Availability.ABSENT:
+                    continue
+                identity = entry.id or entry.path
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                summary.issues += 1
+                summary.unverified += not entry.available
+                facts = self.release_facts.get(entry.id)
+                if facts and facts.primary_language:
+                    summary.languages[facts.primary_language] += 1
+        for path in sorted(self.summaries, key=lambda folder: len(folder.parts), reverse=True):
+            if path != ROOT and path.parent in self.summaries:
+                summary, parent = self.summaries[path], self.summaries[path.parent]
+                parent.issues += summary.issues
+                parent.unverified += summary.unverified
+                parent.languages.update(summary.languages)
+
+    def apply_metadata(self, entry_id, path, title, facts):
+        old = self.release_facts.get(entry_id, ReleaseFacts())
+        if title:
+            self.metadata_titles[entry_id] = title
+        else:
+            self.metadata_titles.pop(entry_id, None)
+        if facts.number or facts.language:
+            self.release_facts[entry_id] = facts
+        else:
+            self.release_facts.pop(entry_id, None)
+        if old.primary_language == facts.primary_language:
+            return ()
+        for ancestor in path.parents:
+            if ancestor not in self.summaries:
+                continue
+            languages = self.summaries[ancestor].languages
+            if old.primary_language:
+                languages[old.primary_language] -= 1
+                if languages[old.primary_language] <= 0:
+                    del languages[old.primary_language]
+            if facts.primary_language:
+                languages[facts.primary_language] += 1
+        return path.parents
 
 
 def sort_key(entry: Entry):

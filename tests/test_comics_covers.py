@@ -364,7 +364,7 @@ def test_real_covers_are_displayed_and_cached(app, tmp_path, monkeypatch):
         tab = load_window(win, root, monkeypatch)
         wait_for(lambda: sum(tab.model.index(i, 0).data(COVER_ROLE) is not None
                              for i in range(tab.model.rowCount())) == 4)
-        assert tab.model.index(0, 0).data(COVER_ROLE) is None
+        assert tab.model.card_index(0).data(COVER_ROLE) is None
         capture(win, "16-comics-cbz-covers.png")
         wait_for(lambda: not tab.covers.timer.isActive())
         wait_for_events(lambda: tab.metadata.timer.interval() == 60_000 and not tab.metadata.pending)
@@ -420,7 +420,7 @@ def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tm
         wait_for(lambda: len(started) == 2)
         assert peak == len(tab.covers.pending) == 2
         visible = [card.entry.id for i, card in enumerate(tab.model.entries)
-                   if tab.grid.visualRect(tab.model.index(i, 0)).intersects(tab.grid.viewport().rect())]
+                   if tab.grid.visualRect(tab.model.card_index(i)).intersects(tab.grid.viewport().rect())]
         assert all(item.entry.id in visible for item in started)
         tick = Event()
         QTimer.singleShot(0, tick.set)
