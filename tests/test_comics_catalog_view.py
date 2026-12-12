@@ -248,8 +248,15 @@ def test_large_catalog_keeps_geometry_and_scroll_on_updates(app, tmp_path):
         assert "10 000 выпусков" in tab.summary.text()
         tab.list_mode.click()
         bar = tab.grid.verticalScrollBar()
-        wait_for_events(lambda: bar.maximum() >= 900_000)
-        bar.setValue(60_000)
+        last = tab.model.card_index(len(tab.model.entries) - 1)
+
+        def laid_out():
+            rect = tab.grid.visualRect(last)
+            return (rect.width() > TILE_SIZE.width() and rect.top() > tab.grid.viewport().height()
+                    and bar.maximum() > 0)
+
+        wait_for_events(laid_out)
+        bar.setValue(bar.maximum() // 3)
         original = bar.value()
         assert original > 0
 
@@ -261,6 +268,7 @@ def test_large_catalog_keeps_geometry_and_scroll_on_updates(app, tmp_path):
         wait_for_events(visible_card)
         position = visible_card()
         assert tab.model.card(position) is not None
+        assert tab.model.card_row(position) > 1000
         card = tab.model.card(position)
         tab._metadata_changed(snapshot.source, card.entry.id, card.entry.path, "Сохранённое название",
                               ReleaseFacts("7", "en"))
