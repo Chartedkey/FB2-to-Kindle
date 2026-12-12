@@ -30,6 +30,7 @@ MAX_ARCHIVE_BYTES = 4 * 1024**3 - 1
 MAX_MEMBERS = 4096
 MAX_DIRECTORY_BYTES = 4 * MIB
 MAX_XML_BYTES = 128 * 1024
+MAX_XML_DEPTH = 32
 MAX_IMAGE_BYTES = 16 * MIB
 MAX_JOB_BYTES = 32 * MIB
 MAX_RATIO = 250
@@ -129,7 +130,7 @@ def _open_local_file(source: Source, relative: Path):
         path, info = _windows_local_path(source, relative)
         if not stat.S_ISREG(info.st_mode):
             raise CoverUnavailable("Not a regular file")
-        stream = path.open("rb")
+        stream = comics_locations.windows_open_readonly(path)
     else:
         directory = _open_local_directory(source, relative.parts[:-1])
         try:
@@ -241,13 +242,46 @@ def _read_member(archive, member, limit: int, budget: list[int]) -> bytes:
         return stream.read(member.file_size + 1)
 
 
-def _front_covers(data: bytes, page_count: int) -> tuple[list[int], set[int]]:
+def _parse_comicinfo(data: bytes, start, end, characters=None):
     parser = expat.ParserCreate(namespace_separator="|")
+    depth = 0
+
+    def open_element(name, attrs):
+        nonlocal depth
+        depth += 1
+        if depth > MAX_XML_DEPTH:
+            raise CoverUnavailable("ComicInfo.xml depth limit")
+        start(name.rsplit("|", 1)[-1], attrs)
+
+    def close_element(name):
+        nonlocal depth
+        end(name.rsplit("|", 1)[-1])
+        depth -= 1
+
+    def reject_doctype(*_):
+        raise CoverUnavailable("DTD is forbidden in ComicInfo.xml")
+
+    parser.StartElementHandler = open_element
+    parser.EndElementHandler = close_element
+    parser.CharacterDataHandler = characters
+    parser.StartDoctypeDeclHandler = reject_doctype
+    parser.ExternalEntityRefHandler = reject_doctype
+    parser.Parse(data, True)
+
+
+def _comicinfo_member(members):
+    return min(((name, member) for name, member in members if
+                name.rsplit("/", 1)[-1].casefold() == "comicinfo.xml" and not _service_page(name)),
+               key=lambda pair: (pair[0].count("/"), pair[0].casefold(), pair[0]),
+               default=(None, None))
+
+
+def _front_covers(data: bytes, page_count: int) -> tuple[list[int], set[int]]:
     parents = []
     front, excluded = [], set()
 
     def start(name, attrs):
-        parents.append(name.rsplit("|", 1)[-1])
+        parents.append(name)
         if parents != ["ComicInfo", "Pages", "Page"]:
             return
         raw_index = attrs.get("Image", "")
@@ -262,14 +296,7 @@ def _front_covers(data: bytes, page_count: int) -> tuple[list[int], set[int]]:
         if tag in {"backcover", "advertisement", "delete"}:
             excluded.add(page)
 
-    def reject_doctype(*_):
-        raise CoverUnavailable("DTD is forbidden in ComicInfo.xml")
-
-    parser.StartElementHandler = start
-    parser.EndElementHandler = lambda name: parents.pop()
-    parser.StartDoctypeDeclHandler = reject_doctype
-    parser.ExternalEntityRefHandler = reject_doctype
-    parser.Parse(data, True)
+    _parse_comicinfo(data, start, lambda _: parents.pop())
     return front[:MAX_ATTEMPTS], excluded
 
 
@@ -321,13 +348,11 @@ def extract(stream, length: int, cancelled: Event) -> QImage:
                             and not any(part.startswith(".") or part.lower() == "__macosx" for part in name.split("/"))),
                            key=lambda pair: _natural_name(pair[0]))
             budget = [MAX_JOB_BYTES]
-            xml = sorted(((name, member) for name, member in members if
-                          name.rsplit("/", 1)[-1].casefold() == "comicinfo.xml" and not _service_page(name)),
-                         key=lambda pair: (pair[0].count("/"), pair[0].casefold()))
+            _, xml = _comicinfo_member(members)
             front, excluded = [], set()
-            if xml and not cancelled.is_set():
+            if xml is not None and not cancelled.is_set():
                 try:
-                    front, excluded = _front_covers(_read_member(archive, xml[0][1], MAX_XML_BYTES, budget),
+                    front, excluded = _front_covers(_read_member(archive, xml, MAX_XML_BYTES, budget),
                                                     len(pages))
                 except (*MEMBER_ERRORS, expat.ExpatError):
                     pass

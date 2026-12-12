@@ -17,7 +17,8 @@ from . import comics_catalog, comics_locations
 from .comics_catalog import ROOT, Availability, Catalog, Entry, sort_key
 from .comics_locations import Location
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+METADATA_PARSER_VERSION = 1
 SOURCE_TYPES = {"comics": "Комиксы", "manga": "Манга", "mixed": "Смешанная коллекция"}
 APPLICATION_ID = 0x46424349  # FBCI
 _INITIALIZE_LOCK = Lock()
@@ -76,11 +77,11 @@ class ComicsIndex:
                         # A cancelled source selection must not roll back the schema.
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
-                    elif application != APPLICATION_ID or version not in (1, 2, SCHEMA_VERSION):
+                    elif application != APPLICATION_ID or version not in (1, 2, 3, SCHEMA_VERSION):
                         raise UnsupportedIndex("Неизвестный формат или версия базы comics.sqlite3.")
                     if create and db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Повреждена база comics.sqlite3.")
-                    if version in (1, 2):
+                    if version in (1, 2, 3):
                         if not create:
                             raise UnsupportedIndex("Откройте вкладку для обновления версии базы comics.sqlite3.")
                         self._backup()
@@ -94,19 +95,29 @@ class ComicsIndex:
     def _backup(self):
         # A separate reader copies the committed snapshot while this writer
         # holds a reserved lock, before any schema change is made.
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.stem}.before-v3-",
-                                         suffix=".tmp", delete=False) as file:
-            temporary = Path(file.name)
-        try:
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as original:
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as original:
+            version, = original.execute("PRAGMA user_version").fetchone()
+            next_schema = 3 if version < 3 else 4
+            with tempfile.NamedTemporaryFile(dir=self.path.parent,
+                                             prefix=f"{self.path.stem}.before-v{next_schema}-",
+                                             suffix=".tmp", delete=False) as file:
+                temporary = Path(file.name)
+            try:
                 with closing(sqlite3.connect(temporary)) as backup:
                     original.backup(backup)
-            temporary.replace(temporary.with_suffix(".sqlite3"))
-        finally:
-            temporary.unlink(missing_ok=True)
+                temporary.replace(temporary.with_suffix(".sqlite3"))
+            finally:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _migrate(db, version):
+        if version < 3:
+            ComicsIndex._migrate_sources(db, version)
+        ComicsIndex._create_metadata(db)
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _migrate_sources(db, version):
         if version == 1:
             db.execute("ALTER TABLE sources ADD COLUMN applied_generation INTEGER")
         db.execute("DROP INDEX one_active_source")
@@ -127,7 +138,6 @@ class ComicsIndex:
             UPDATE sources SET verification='confirmation'
             WHERE scan_result<>'never' OR EXISTS(SELECT 1 FROM entries WHERE source_id=sources.id)
         """)
-        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
     def _create(db):
@@ -166,7 +176,28 @@ class ComicsIndex:
             )
         """)
         db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+        ComicsIndex._create_metadata(db)
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _create_metadata(db):
+        db.execute("""
+            CREATE TABLE comicinfo (
+                entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id),
+                attempt_id TEXT NOT NULL,
+                attempted_size INTEGER NOT NULL,
+                attempted_mtime_ns INTEGER NOT NULL,
+                parser_version INTEGER NOT NULL,
+                attempted_ns INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('ok','missing','invalid','temporary')),
+                title TEXT,
+                fields TEXT,
+                xml_member TEXT,
+                result_size INTEGER,
+                result_mtime_ns INTEGER,
+                result_parser INTEGER
+            )
+        """)
 
     def initialize(self, legacy_root: str, cancelled: Event) -> list[Snapshot]:
         """Import comics_root only into an empty index, including disabled rows."""
@@ -326,7 +357,12 @@ class ComicsIndex:
         applied = row["applied_generation"]
         if not source.active:
             return Snapshot(source, catalog)
-        for record in db.execute("SELECT * FROM entries WHERE source_id=?", (source.id,)):
+        for record in db.execute("""
+                SELECT e.*, m.title AS metadata_title FROM entries e
+                LEFT JOIN comicinfo m ON m.entry_id=e.id AND m.state='ok'
+                    AND m.result_size=e.size_bytes AND m.result_mtime_ns=e.modified_ns AND m.result_parser=?
+                WHERE e.source_id=?
+                """, (METADATA_PARSER_VERSION, source.id)):
             path = Path(record["relative_path"])
             is_folder = record["kind"] == "folder"
             present = bool(record["present"])
@@ -337,6 +373,8 @@ class ComicsIndex:
                 availability = Availability.PRESENT if present else Availability.ABSENT
             entry = Entry(path, is_folder, record["size_bytes"], record["modified_ns"], record["id"],
                           availability, present)
+            if record["metadata_title"] and present:
+                catalog.metadata_titles[entry.id] = record["metadata_title"]
             catalog.folders.setdefault(path.parent, []).append(entry)
             if is_folder:
                 catalog.folders.setdefault(path, [])

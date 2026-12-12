@@ -16,10 +16,11 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb2kindle import comics_covers as covers, comics_index, comics_locations, core
 from fb2kindle.comics_catalog import ROOT, Availability
+from fb2kindle.comics_metadata_store import MetadataStore
 from fb2kindle.ui import comics_cover_loader
 from fb2kindle.ui.comics_tab import COVER_ROLE
 from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for
+from test_comics import app, capture, click_card, wait_for, wait_for_events
 
 
 def picture(color="red", format="PNG", size=(400, 600)):
@@ -366,6 +367,7 @@ def test_real_covers_are_displayed_and_cached(app, tmp_path, monkeypatch):
         assert tab.model.index(0, 0).data(COVER_ROLE) is None
         capture(win, "16-comics-cbz-covers.png")
         wait_for(lambda: not tab.covers.timer.isActive())
+        wait_for_events(lambda: tab.metadata.timer.interval() == 60_000 and not tab.metadata.pending)
         root.rename(tmp_path / "Недоступная коллекция")
         tab.refresh.click()
         wait_for(lambda: not tab.jobs)
@@ -377,6 +379,8 @@ def test_real_covers_are_displayed_and_cached(app, tmp_path, monkeypatch):
 
 
 def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tmp_path, monkeypatch):
+    # This test observes the cover scheduler alone. The metadata tests exercise shared slots.
+    monkeypatch.setattr(MetadataStore, "plan", lambda self, **options: [])
     root = tmp_path / "Коллекция"
     folder = root / "Подпапка"
     folder.mkdir(parents=True)

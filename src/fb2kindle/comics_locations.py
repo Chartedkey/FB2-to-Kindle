@@ -60,17 +60,50 @@ def _windows_volume_path(path: Path) -> str:
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
 
-    name = str(path)
-    if not name.startswith("\\\\?\\"):
-        name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
     # Open only the directory, sharing writes and deletes so it doesn't block other apps.
-    handle = open_directory(name, 0, 7, None, 3, 0x02000000, None)
+    handle = open_directory(_windows_extended_path(path), 0, 7, None, 3, 0x02000000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         return windows_handle_path(handle)
     finally:
         close(handle)
+
+
+def _windows_extended_path(path: Path) -> str:
+    name = str(path)
+    if name.startswith("\\\\?\\"):
+        return name
+    return "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+
+
+def windows_open_readonly(path: Path):
+    """Open a file without preventing moves or replacements during background reads."""
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING.
+    handle = open_file(_windows_extended_path(path), 0x80000000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def windows_handle_path(handle: int) -> str:
