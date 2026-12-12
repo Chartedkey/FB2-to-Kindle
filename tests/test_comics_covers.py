@@ -428,7 +428,8 @@ def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tm
         wait_for(lambda: tab.model.index(0, 0).data(COVER_ROLE) is not None)
         assert color(tab.model.index(0, 0).data(COVER_ROLE).toImage()) == "lime"
         assert not any(item.key in tab.covers.images for item in started)
-        assert len(next_calls) == 1 and peak == 2
+        # The mocked cache sees one request for the folder and one for the issue card.
+        assert len(next_calls) == 2 and peak == 2
     finally:
         release.set()
         win.close()

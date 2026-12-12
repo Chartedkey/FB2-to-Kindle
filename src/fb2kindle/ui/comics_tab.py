@@ -11,16 +11,18 @@ from threading import Event, Thread
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QShortcut
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QListView, QStyle,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QListView, QMenu, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .. import comics_catalog, comics_index, core
 from ..comics_catalog import Availability
 from .common import bold, button, card, muted
 from .comics_cover_loader import CoverLoader
+from .comics_folder_cover_dialog import FolderCoverDialog
 from .comics_sources import SourcesDialog, source_status
 
 COVER_ROLE = Qt.ItemDataRole.UserRole + 2
+FOLDER_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class Card:
     entry: comics_catalog.Entry
     source: comics_index.Source
     caption: str = ""
+    catalog: comics_catalog.Catalog | None = None
 
     @property
     def title(self) -> str:
@@ -65,6 +68,8 @@ class CatalogModel(QAbstractListModel):
             return entry.title
         if role == COVER_ROLE:
             return self.covers.pixmap(index.row())
+        if role == FOLDER_ROLE:
+            return entry.is_folder
         if role == Qt.ItemDataRole.DecorationRole:
             return self.folder_icon if entry.is_folder else self.issue_icon
         if role == Qt.ItemDataRole.UserRole:
@@ -118,6 +123,11 @@ class CatalogCard(QStyledItemDelegate):
                 painter.setOpacity(0.65)
             painter.drawPixmap(target, cover, cover.rect())
             painter.restore()
+            if index.data(FOLDER_ROLE):
+                icon = index.data(Qt.ItemDataRole.DecorationRole)
+                painter.setBrush(QColor("#FFFFFF"))
+                painter.drawRoundedRect(QRect(placeholder.left() + 4, placeholder.top() + 4, 25, 23), 4, 4)
+                icon.paint(painter, placeholder.left() + 7, placeholder.top() + 6, 19, 19)
 
         caption = index.data(Qt.ItemDataRole.UserRole + 1)
         title_bounds = bounds.adjusted(12, bounds.height() - 43, -12, -5)
@@ -159,6 +169,7 @@ class ComicsTab(QWidget):
         self.jobs: dict[str | None, tuple[SimpleQueue, Event, str]] = {}
         self.scan_queue: deque[str] = deque()
         self.dialog: SourcesDialog | None = None
+        self.cover_dialog: FolderCoverDialog | None = None
         self.poll = QTimer(self, interval=40)
         self.poll.timeout.connect(self._receive)
 
@@ -202,6 +213,8 @@ class ComicsTab(QWidget):
         self.grid.setModel(self.model)
         self.grid.setItemDelegate(CatalogCard(self.grid, self.covers))
         self.grid.clicked.connect(self._open)
+        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._cover_menu)
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self.grid)
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -232,6 +245,32 @@ class ComicsTab(QWidget):
         self._update_dialog()
         self.dialog.show()
         self.dialog.raise_()
+
+    def _cover_menu(self, point):
+        index = self.grid.indexAt(point)
+        if index.isValid() and index.data(FOLDER_ROLE):
+            folder = self.model.entries[index.row()]
+            if folder.entry.id and folder.source.id not in self._disabling_sources():
+                menu = QMenu(self.grid)
+                change = menu.addAction("Изменить обложку")
+                if menu.exec(self.grid.viewport().mapToGlobal(point)) == change:
+                    self._edit_cover(folder)
+
+    def _edit_cover(self, folder):
+        snapshot = self.snapshots.get(folder.source.id)
+        if (self.cover_dialog or snapshot is None or snapshot.catalog is not folder.catalog
+                or folder.source.id in self._disabling_sources()):
+            return
+        dialog = FolderCoverDialog(self, self.covers, folder)
+        self.cover_dialog = dialog
+        self.covers.editing = True
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.covers.cover_edited(folder.entry.id)
+        finally:
+            self.cover_dialog = None
+            self.covers.editing = False
+            dialog.deleteLater()
 
     def choose_folder(self):
         if None in self.jobs or not self.loaded:
@@ -326,6 +365,8 @@ class ComicsTab(QWidget):
                 self.loaded = True
                 for snapshot in snapshots:
                     source = snapshot.source
+                    if self.cover_dialog and self.cover_dialog.card.source.id == source.id:
+                        self.cover_dialog.reject()
                     self.snapshots[source.id] = snapshot
                     if source.active and (kind in ("add", "enable", "confirm") or
                                           kind == "load" and source.scan_result == "never"):
@@ -343,6 +384,8 @@ class ComicsTab(QWidget):
             self.poll.stop()
 
     def shutdown(self):
+        if self.cover_dialog:
+            self.cover_dialog.reject()
         self.covers.shutdown()
         for _, cancelled, _ in self.jobs.values():
             cancelled.set()
@@ -382,7 +425,7 @@ class ComicsTab(QWidget):
             while self.folder not in snapshot.catalog.folders and self.folder != comics_catalog.ROOT:
                 self.folder = self.folder.parent
             children = snapshot.catalog.folders.get(self.folder, [])
-            cards = [Card(entry, snapshot.source) for entry in children]
+            cards = [Card(entry, snapshot.source, catalog=snapshot.catalog) for entry in children]
             parts = list(self.folder.parts)
             if parts:
                 parts[0] = f"{snapshot.source.name} · {parts[0]}"
@@ -394,7 +437,7 @@ class ComicsTab(QWidget):
                 if names[caption.casefold()] > 1:
                     caption = item.source.root
                 for entry in item.catalog.folders.get(comics_catalog.ROOT, []):
-                    cards.append(Card(entry, item.source, caption if len(active) > 1 else ""))
+                    cards.append(Card(entry, item.source, caption if len(active) > 1 else "", item.catalog))
             cards.sort(key=lambda item: (comics_catalog.sort_key(item.entry), item.source.name.casefold(),
                                         item.source.root))
             parts = []

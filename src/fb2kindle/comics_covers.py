@@ -51,7 +51,7 @@ SERVICE_NAMES = {"back", "backcover", "rear", "rearcover", "logo", "logos", "adv
                  "advertisement", "ads", "credits", "watermark", "translator", "переводчики",
                  "реклама", "логотип", "задняяобложка", "задник", "служебное"}
 SYSTEM_NAMES = {"__macosx", "thumbs.db", "desktop.ini"}
-CACHE_NAME = re.compile(r"[0-9a-f]{64}\.(?:png|miss)")
+CACHE_NAME = re.compile(r"[0-9a-f]{64}\.(?:png|miss|ref)")
 
 
 class CoverUnavailable(ValueError):
@@ -89,51 +89,80 @@ def _fingerprint(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _open_local_archive(request: Request):
-    source, entry = request.source, request.entry
-    relative = entry.path
+def _check_local_path(source: Source, relative: Path):
     if (relative.anchor or not relative.parts or len(relative.parts) > 128
             or any(part in (".", "..") or ":" in part or "\\" in part for part in relative.parts)
-            or relative.suffix.lower() != ".cbz" or not entry.available or not _same_source(source)):
-        raise CoverUnavailable("The archive is not available in a verified source")
-    root = Path(source.root)
+            or not _same_source(source)):
+        raise CoverUnavailable("The path is not available in a verified source")
+
+
+def _windows_local_path(source: Source, relative: Path):
+    path = Path(source.root)
+    for part in relative.parts:
+        path /= part
+        info = path.lstat()
+        if _is_link(info):
+            raise CoverUnavailable("Redirected source path")
+    return path, info
+
+
+def _open_local_directory(source: Source, parts):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(Path(source.root).resolve(strict=True), flags)
+    try:
+        root_info = os.fstat(directory)
+        if f"{root_info.st_dev}:{root_info.st_ino}" != source.identity_key:
+            raise CoverUnavailable("Source changed before opening the directory")
+        for part in parts:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def _open_local_file(source: Source, relative: Path):
+    _check_local_path(source, relative)
     if os.name == "nt":
-        path = root
-        for part in relative.parts:
-            path /= part
-            info = path.lstat()
-            if _is_link(info):
-                raise CoverUnavailable("Redirected archive path")
+        path, info = _windows_local_path(source, relative)
         if not stat.S_ISREG(info.st_mode):
-            raise CoverUnavailable("Not a regular archive")
+            raise CoverUnavailable("Not a regular file")
         stream = path.open("rb")
     else:
-        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        directory = os.open(root.resolve(strict=True), directory_flags)
+        directory = _open_local_directory(source, relative.parts[:-1])
         try:
-            root_info = os.fstat(directory)
-            if f"{root_info.st_dev}:{root_info.st_ino}" != source.identity_key:
-                raise CoverUnavailable("Source changed before opening the archive")
-            for part in relative.parts[:-1]:
-                child = os.open(part, directory_flags, dir_fd=directory)
-                os.close(directory)
-                directory = child
             fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         finally:
             os.close(directory)
         stream = os.fdopen(fd, "rb")
     try:
         opened = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(opened.st_mode) or
-                (opened.st_size, opened.st_mtime_ns) != (entry.size, entry.modified_ns)):
-            raise CoverUnavailable("Archive no longer matches the index")
+        if not stat.S_ISREG(opened.st_mode):
+            raise CoverUnavailable("Not a regular file")
         if os.name == "nt":
             import msvcrt
 
             actual = comics_locations.windows_handle_path(msvcrt.get_osfhandle(stream.fileno()))
             expected = str(PureWindowsPath(source.volume_path, *relative.parts))
             if not actual or ntpath.normcase(actual) != ntpath.normcase(expected):
-                raise CoverUnavailable("Opened archive is outside the verified source")
+                raise CoverUnavailable("Opened file is outside the verified source")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _open_local_archive(request: Request):
+    entry = request.entry
+    if not entry.available or entry.path.suffix.lower() != ".cbz":
+        raise CoverUnavailable("Archive is unavailable")
+    stream = _open_local_file(request.source, entry.path)
+    try:
+        opened = os.fstat(stream.fileno())
+        if (opened.st_size, opened.st_mtime_ns) != (entry.size, entry.modified_ns):
+            raise CoverUnavailable("Archive no longer matches the index")
         return stream
     except BaseException:
         stream.close()
@@ -328,6 +357,7 @@ class CoverCache:
     def __init__(self, path: Path):
         self.path = path
         self._lock = Lock()
+        self._issue_locks = tuple(Lock() for _ in range(32))
         self._writes = 0
         self._pruned = False
 
@@ -350,31 +380,25 @@ class CoverCache:
                     path.unlink(missing_ok=True)
 
     def _write(self, path: Path, image: QImage, cancelled: Event) -> int | None:
-        self.path.mkdir(parents=True, exist_ok=True)
-        if _is_link(self.path.lstat()):
-            return
-        buffer = QBuffer()
-        if not image.isNull():
-            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-            if not image.save(buffer, "PNG") or buffer.size() > MAX_THUMBNAIL_BYTES:
-                return
-        with tempfile.NamedTemporaryFile(dir=self.path, suffix=".tmp", delete=False) as file:
-            temporary = Path(file.name)
-            try:
-                file.write(bytes(buffer.data()))
-                file.close()
-                if cancelled.is_set():
-                    return
-                recorded = temporary.stat().st_mtime_ns if image.isNull() else None
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        with self._lock:
-            self._writes += 1
-        self._prune()
+        return self.write_bytes(path, b"" if image.isNull() else _png_bytes(image), cancelled)
+
+    def write_bytes(self, path: Path, data: bytes, cancelled: Event) -> int | None:
+        recorded = _atomic_write(path, data, cancelled)
+        if recorded is not None:
+            with self._lock:
+                self._writes += 1
+            self._prune()
         return recorded
 
+    def read_image(self, key: str) -> QImage:
+        return _decode(_read_store(self.path / (key + ".png"), MAX_THUMBNAIL_BYTES), cached=True)
+
     def load(self, request: Request, cancelled: Event, retry_since: int = 0) -> CoverResult:
+        # A folder, an issue card and the picker can ask for the same thumbnail.
+        with self._issue_locks[int(request.key[:2], 16) % len(self._issue_locks)]:
+            return self._load(request, cancelled, retry_since)
+
+    def _load(self, request: Request, cancelled: Event, retry_since: int) -> CoverResult:
         key = request.key
         thumbnail = self.path / (key + ".png")
         miss = self.path / (key + ".miss")
@@ -384,13 +408,9 @@ class CoverCache:
         try:
             if self.path.is_dir() and not _is_link(self.path.lstat()):
                 self._prune()
-                if not thumbnail.is_symlink() and thumbnail.is_file():
-                    with thumbnail.open("rb") as stream:
-                        data = stream.read(MAX_THUMBNAIL_BYTES + 1)
-                    if len(data) <= MAX_THUMBNAIL_BYTES:
-                        image = _decode(data, cached=True)
-                        if not image.isNull():
-                            return CoverResult(image)
+                image = self.read_image(key)
+                if not image.isNull():
+                    return CoverResult(image)
                 if not miss.is_symlink() and miss.is_file():
                     recorded = miss.stat().st_mtime_ns
                     retry_at = recorded + RETRY_NS
@@ -427,3 +447,43 @@ class CoverCache:
         except OSError:
             pass
         return CoverResult(image, recorded + RETRY_NS if recorded is not None else 0)
+
+
+def _read_store(path: Path, limit: int) -> bytes:
+    try:
+        if _is_link(path.parent.lstat()):
+            return b""
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_link(info) or info.st_size > limit:
+            return b""
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        return data if len(data) <= limit else b""
+    except OSError:
+        return b""
+
+
+def _png_bytes(image: QImage) -> bytes:
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    if image.isNull() or not image.save(buffer, "PNG") or buffer.size() > MAX_THUMBNAIL_BYTES:
+        raise OSError("Не удалось сохранить миниатюру.")
+    return bytes(buffer.data())
+
+
+def _atomic_write(path: Path, data: bytes, cancelled: Event) -> int | None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_link(path.parent.lstat()) or cancelled.is_set():
+        return None
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(data)
+            file.close()
+            recorded = temporary.stat().st_mtime_ns
+            if cancelled.is_set():
+                return None
+            os.replace(temporary, path)
+            return recorded
+        finally:
+            temporary.unlink(missing_ok=True)
