@@ -1,0 +1,429 @@
+"""Bounded local extraction and recoverable caching of automatic CBZ covers."""
+
+from __future__ import annotations
+
+import hashlib
+import ntpath
+import os
+import re
+import stat
+import struct
+import tempfile
+import zipfile
+import zlib
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from threading import Event, Lock
+from time import time_ns
+from xml.parsers import expat
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
+from PySide6.QtGui import QImage, QImageReader
+
+from . import comics_locations
+from .comics_catalog import NUMBERS, Entry, _is_link
+from .comics_index import Source
+
+ALGORITHM_VERSION = 1
+MIB = 1024**2
+MAX_ARCHIVE_BYTES = 4 * 1024**3 - 1
+MAX_MEMBERS = 4096
+MAX_DIRECTORY_BYTES = 4 * MIB
+MAX_XML_BYTES = 128 * 1024
+MAX_IMAGE_BYTES = 16 * MIB
+MAX_JOB_BYTES = 32 * MIB
+MAX_RATIO = 250
+MAX_ATTEMPTS = 8  # per priority tier
+MAX_DIMENSION = 8192
+MAX_PIXELS = 16_000_000
+THUMBNAIL = QSize(256, 384)
+MAX_THUMBNAIL_BYTES = MIB
+CACHE_BYTES = 256 * MIB
+CACHE_FILES = 12_000
+CACHE_PRUNE_BATCH = 64
+RETRY_NS = 3600 * 10**9
+
+END_RECORD = struct.Struct("<4s4H2LH")
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+NAME_WORDS = re.compile(r"[\W_]+")
+COVER_NAMES = {"cover", "front", "frontcover", "обложка", "лицеваяобложка"}
+SERVICE_NAMES = {"back", "backcover", "rear", "rearcover", "logo", "logos", "advert",
+                 "advertisement", "ads", "credits", "watermark", "translator", "переводчики",
+                 "реклама", "логотип", "задняяобложка", "задник", "служебное"}
+SYSTEM_NAMES = {"__macosx", "thumbs.db", "desktop.ini"}
+CACHE_NAME = re.compile(r"[0-9a-f]{64}\.(?:png|miss)")
+
+
+class CoverUnavailable(ValueError):
+    """The archive or a member cannot be safely used as a cover."""
+
+
+@dataclass(frozen=True)
+class CoverResult:
+    image: QImage
+    # Zero means no persisted miss deadline was available.
+    retry_at_ns: int = 0
+
+
+@dataclass(frozen=True)
+class Request:
+    source: Source
+    entry: Entry
+
+    @property
+    def key(self) -> str:
+        value = f"{ALGORITHM_VERSION}:{self.entry.id}:{self.entry.size}:{self.entry.modified_ns}"
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _same_source(source: Source) -> bool:
+    if not source.active or source.verification != "verified" or not source.identity_key:
+        return False
+    try:
+        return comics_locations.locate(source.root).identity == source.identity_key
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _fingerprint(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _open_local_archive(request: Request):
+    source, entry = request.source, request.entry
+    relative = entry.path
+    if (relative.anchor or not relative.parts or len(relative.parts) > 128
+            or any(part in (".", "..") or ":" in part or "\\" in part for part in relative.parts)
+            or relative.suffix.lower() != ".cbz" or not entry.available or not _same_source(source)):
+        raise CoverUnavailable("The archive is not available in a verified source")
+    root = Path(source.root)
+    if os.name == "nt":
+        path = root
+        for part in relative.parts:
+            path /= part
+            info = path.lstat()
+            if _is_link(info):
+                raise CoverUnavailable("Redirected archive path")
+        if not stat.S_ISREG(info.st_mode):
+            raise CoverUnavailable("Not a regular archive")
+        stream = path.open("rb")
+    else:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(root.resolve(strict=True), directory_flags)
+        try:
+            root_info = os.fstat(directory)
+            if f"{root_info.st_dev}:{root_info.st_ino}" != source.identity_key:
+                raise CoverUnavailable("Source changed before opening the archive")
+            for part in relative.parts[:-1]:
+                child = os.open(part, directory_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        stream = os.fdopen(fd, "rb")
+    try:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or
+                (opened.st_size, opened.st_mtime_ns) != (entry.size, entry.modified_ns)):
+            raise CoverUnavailable("Archive no longer matches the index")
+        if os.name == "nt":
+            import msvcrt
+
+            actual = comics_locations.windows_handle_path(msvcrt.get_osfhandle(stream.fileno()))
+            expected = str(PureWindowsPath(source.volume_path, *relative.parts))
+            if not actual or ntpath.normcase(actual) != ntpath.normcase(expected):
+                raise CoverUnavailable("Opened archive is outside the verified source")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _check_directory(stream, length: int) -> None:
+    # Validate the ordinary single-volume ZIP directory before ZipFile allocates it.
+    if not END_RECORD.size <= length <= MAX_ARCHIVE_BYTES:
+        raise CoverUnavailable("Archive size limit")
+    tail_size = min(length, END_RECORD.size + 65535)
+    stream.seek(length - tail_size)
+    tail = stream.read(tail_size)
+    position = tail.rfind(b"PK\x05\x06")
+    if position < 0 or position + END_RECORD.size > len(tail):
+        raise CoverUnavailable("Missing ZIP directory")
+    _, disk, directory_disk, disk_count, count, size, offset, comment = END_RECORD.unpack_from(tail, position)
+    end_offset = length - tail_size + position
+    if (disk or directory_disk or disk_count != count or count > MAX_MEMBERS or size > MAX_DIRECTORY_BYTES
+            or offset + size != end_offset or position + END_RECORD.size + comment != len(tail)):
+        raise CoverUnavailable("Unsupported ZIP directory")
+    if end_offset >= 20:
+        stream.seek(end_offset - 20)
+        if stream.read(4) == b"PK\x06\x07":
+            raise CoverUnavailable("ZIP64 archives are outside the cover reader limits")
+    stream.seek(offset)
+    directory = stream.read(size)
+    position = 0
+    for _ in range(count):
+        if directory[position:position + 4] != b"PK\x01\x02" or position + 46 > len(directory):
+            raise CoverUnavailable("Invalid ZIP directory record")
+        position += 46 + sum(struct.unpack_from("<3H", directory, position + 28))
+    if position != len(directory) or len(directory) != size:
+        raise CoverUnavailable("ZIP directory length mismatch")
+
+
+def _member_name(member: zipfile.ZipInfo) -> str:
+    name = member.orig_filename.replace("\\", "/")
+    mode = stat.S_IFMT(member.external_attr >> 16)
+    if (len(name) > 1024 or "\x00" in name or member.is_dir() or mode not in (0, stat.S_IFREG)
+            or any(part in ("", ".", "..") or ":" in part for part in name.split("/"))):
+        return ""
+    return name
+
+
+def _natural_name(name: str) -> tuple:
+    return (tuple(int(part) if ix % 2 else part for ix, part in enumerate(NUMBERS.split(name.casefold()))),
+            name)
+
+
+def _service_page(name: str) -> bool:
+    parts = name.lower().split("/")
+    if any(part.startswith(".") or part in SYSTEM_NAMES for part in parts):
+        return True
+    for part in (*parts[:-1], parts[-1].rsplit(".", 1)[0]):
+        words = [word for word in NAME_WORDS.split(part.casefold()) if word]
+        if SERVICE_NAMES.intersection(words) or re.sub(r"\d+$", "", "".join(words)) in SERVICE_NAMES:
+            return True
+    return False
+
+
+def _named_cover(name: str) -> bool:
+    stem = name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    words = NAME_WORDS.split(stem.casefold())
+    return "".join(word for word in words if not word.isdecimal()) in COVER_NAMES
+
+
+def _read_member(archive, member, limit: int, budget: list[int]) -> bytes:
+    charge = max(member.file_size, member.compress_size)
+    if (member.flag_bits & 1 or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or not 0 < charge <= limit or member.file_size > MAX_RATIO * max(member.compress_size, 1)
+            or charge > budget[0]):
+        raise CoverUnavailable("Unusable archive member")
+    budget[0] -= charge
+    with archive.open(member, "r") as stream:
+        return stream.read(member.file_size + 1)
+
+
+def _front_covers(data: bytes, page_count: int) -> tuple[list[int], set[int]]:
+    parser = expat.ParserCreate(namespace_separator="|")
+    parents = []
+    front, excluded = [], set()
+
+    def start(name, attrs):
+        parents.append(name.rsplit("|", 1)[-1])
+        if parents != ["ComicInfo", "Pages", "Page"]:
+            return
+        raw_index = attrs.get("Image", "")
+        if not 0 < len(raw_index) <= 8 or not raw_index.isascii() or not raw_index.isdecimal():
+            return
+        page = int(raw_index)
+        if page >= page_count:
+            return
+        tag = attrs.get("Type", "").casefold()
+        if tag == "frontcover":
+            front.append(page)
+        if tag in {"backcover", "advertisement", "delete"}:
+            excluded.add(page)
+
+    def reject_doctype(*_):
+        raise CoverUnavailable("DTD is forbidden in ComicInfo.xml")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda name: parents.pop()
+    parser.StartDoctypeDeclHandler = reject_doctype
+    parser.ExternalEntityRefHandler = reject_doctype
+    parser.Parse(data, True)
+    return front[:MAX_ATTEMPTS], excluded
+
+
+def _decode(data: bytes, *, cached=False) -> QImage:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        fmt = b"png"
+    elif not cached and data.startswith(b"\xff\xd8\xff"):
+        fmt = b"jpeg"
+    elif not cached and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        fmt = b"webp"
+    else:
+        return QImage()
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer, fmt)
+    reader.setAutoDetectImageFormat(False)
+    size = reader.size()
+    width, height = size.width(), size.height()
+    if (not 0 < width <= MAX_DIMENSION or not 0 < height <= MAX_DIMENSION or width * height > MAX_PIXELS
+            or cached and (width > THUMBNAIL.width() or height > THUMBNAIL.height())):
+        return QImage()
+    reader.setAutoTransform(True)
+    if width > THUMBNAIL.width() or height > THUMBNAIL.height():
+        fit = size.scaled(THUMBNAIL, Qt.AspectRatioMode.KeepAspectRatio)
+        reader.setScaledSize(QSize(max(1, fit.width()), max(1, fit.height())))
+    image = reader.read()
+    if image.isNull():
+        return image
+    if image.width() > THUMBNAIL.width() or image.height() > THUMBNAIL.height():
+        fit = image.size().scaled(THUMBNAIL, Qt.AspectRatioMode.KeepAspectRatio)
+        return image.scaled(max(1, fit.width()), max(1, fit.height()),
+                            Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return image
+
+
+MEMBER_ERRORS = (CoverUnavailable, zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, EOFError, zlib.error)
+ARCHIVE_ERRORS = (*MEMBER_ERRORS, ValueError, struct.error)
+
+
+def extract(stream, length: int, cancelled: Event) -> QImage:
+    """Read only bounded metadata and candidate images from a read-only stream."""
+    try:
+        _check_directory(stream, length)
+        with zipfile.ZipFile(stream, "r") as archive:
+            members = [(name, member) for member in archive.infolist() if (name := _member_name(member))]
+            pages = sorted(((name, member) for name, member in members if
+                            name.lower().endswith(IMAGE_SUFFIXES)
+                            and not any(part.startswith(".") or part.lower() == "__macosx" for part in name.split("/"))),
+                           key=lambda pair: _natural_name(pair[0]))
+            budget = [MAX_JOB_BYTES]
+            xml = sorted(((name, member) for name, member in members if
+                          name.rsplit("/", 1)[-1].casefold() == "comicinfo.xml" and not _service_page(name)),
+                         key=lambda pair: (pair[0].count("/"), pair[0].casefold()))
+            front, excluded = [], set()
+            if xml and not cancelled.is_set():
+                try:
+                    front, excluded = _front_covers(_read_member(archive, xml[0][1], MAX_XML_BYTES, budget),
+                                                    len(pages))
+                except (*MEMBER_ERRORS, expat.ExpatError):
+                    pass
+            eligible = [ix for ix, (name, _) in enumerate(pages) if ix not in excluded and not _service_page(name)]
+            named = [ix for ix in eligible if _named_cover(pages[ix][0])]
+            tried = set()
+            for group in (front, named, eligible):
+                candidates = [ix for ix in dict.fromkeys(group) if ix not in tried and ix not in excluded]
+                for ix in candidates[:MAX_ATTEMPTS]:
+                    if cancelled.is_set():
+                        return QImage()
+                    tried.add(ix)
+                    try:
+                        image = _decode(_read_member(archive, pages[ix][1], MAX_IMAGE_BYTES, budget))
+                    except MEMBER_ERRORS:
+                        continue
+                    if not image.isNull():
+                        return image
+    except ARCHIVE_ERRORS:
+        pass
+    return QImage()
+
+
+class CoverCache:
+    """Automatic covers only. User overrides can use separate storage keyed by record UUID."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = Lock()
+        self._writes = 0
+        self._pruned = False
+
+    def _prune(self):
+        with self._lock:
+            if self._pruned and self._writes < CACHE_PRUNE_BATCH:
+                return
+            self._writes = 0
+            self._pruned = True
+            files = []
+            for item in self.path.iterdir():
+                if CACHE_NAME.fullmatch(item.name):
+                    info = item.lstat()
+                    if stat.S_ISREG(info.st_mode) and not _is_link(info):
+                        files.append((info.st_mtime_ns, info.st_size, item))
+            total = 0
+            for index, (_, size, path) in enumerate(sorted(files, reverse=True)):
+                total += size
+                if total > CACHE_BYTES or index >= CACHE_FILES:
+                    path.unlink(missing_ok=True)
+
+    def _write(self, path: Path, image: QImage, cancelled: Event) -> int | None:
+        self.path.mkdir(parents=True, exist_ok=True)
+        if _is_link(self.path.lstat()):
+            return
+        buffer = QBuffer()
+        if not image.isNull():
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not image.save(buffer, "PNG") or buffer.size() > MAX_THUMBNAIL_BYTES:
+                return
+        with tempfile.NamedTemporaryFile(dir=self.path, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                file.write(bytes(buffer.data()))
+                file.close()
+                if cancelled.is_set():
+                    return
+                recorded = temporary.stat().st_mtime_ns if image.isNull() else None
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        with self._lock:
+            self._writes += 1
+        self._prune()
+        return recorded
+
+    def load(self, request: Request, cancelled: Event, retry_since: int = 0) -> CoverResult:
+        key = request.key
+        thumbnail = self.path / (key + ".png")
+        miss = self.path / (key + ".miss")
+        unavailable = CoverResult(QImage())
+        if cancelled.is_set():
+            return unavailable
+        try:
+            if self.path.is_dir() and not _is_link(self.path.lstat()):
+                self._prune()
+                if not thumbnail.is_symlink() and thumbnail.is_file():
+                    with thumbnail.open("rb") as stream:
+                        data = stream.read(MAX_THUMBNAIL_BYTES + 1)
+                    if len(data) <= MAX_THUMBNAIL_BYTES:
+                        image = _decode(data, cached=True)
+                        if not image.isNull():
+                            return CoverResult(image)
+                if not miss.is_symlink() and miss.is_file():
+                    recorded = miss.stat().st_mtime_ns
+                    retry_at = recorded + RETRY_NS
+                    if recorded >= retry_since and time_ns() < retry_at:
+                        return CoverResult(QImage(), retry_at)
+        except OSError:
+            pass
+        try:
+            if cancelled.is_set():
+                return unavailable
+            with _open_local_archive(request) as stream:
+                info = os.fstat(stream.fileno())
+                image = extract(stream, info.st_size, cancelled)
+                if _fingerprint(info) != _fingerprint(os.fstat(stream.fileno())):
+                    return unavailable
+            if cancelled.is_set():
+                return unavailable
+            if image.isNull():
+                if not _same_source(request.source):
+                    return unavailable
+            else:
+                # The original FD can remain valid after replacement of the path.
+                # Reopen without reading payload and compare the current file.
+                with _open_local_archive(request) as current:
+                    if _fingerprint(info) != _fingerprint(os.fstat(current.fileno())):
+                        return unavailable
+            if cancelled.is_set():
+                return unavailable
+        except ARCHIVE_ERRORS:
+            return unavailable
+        recorded = None
+        try:
+            recorded = self._write(miss if image.isNull() else thumbnail, image, cancelled)
+        except OSError:
+            pass
+        return CoverResult(image, recorded + RETRY_NS if recorded is not None else 0)

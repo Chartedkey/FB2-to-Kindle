@@ -287,7 +287,13 @@ def test_index_migrates_once_and_preserves_catalog_and_file_metadata(indexed):
     assert snapshot.source == first.source
     assert snapshot.catalog == first.catalog
     unchanged = refresh(restarted, source)
-    assert unchanged.catalog == first.catalog
+    # NTFS can update the directory timestamp after the first enumeration.
+    # A rescan preserves identity and file metadata; directory mtime is observational.
+    rescanned_folder, = unchanged.catalog.folders[Path(".")]
+    assert rescanned_folder.path == folder.path and rescanned_folder.id == folder.id
+    assert rescanned_folder.is_folder and rescanned_folder.available
+    assert unchanged.catalog.folders.keys() == first.catalog.folders.keys()
+    assert unchanged.catalog.folders[Path("Серия")] == [entry]
 
     issue.write_bytes(b"updated content")
     os.utime(issue, ns=(entry.modified_ns, entry.modified_ns + 2_000_000_000))
