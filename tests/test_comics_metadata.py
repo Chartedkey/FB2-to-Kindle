@@ -356,7 +356,22 @@ def test_plans_visible_ids_and_isolates_sources(library):
 def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp_path, monkeypatch):
     from threading import Lock
 
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    def wait_in_event_loop(predicate):
+        if predicate():
+            return
+        loop = QEventLoop()
+        check = QTimer(interval=15)
+        check.timeout.connect(lambda: loop.quit() if predicate() else None)
+        deadline = QTimer(singleShot=True, interval=15_000)
+        deadline.timeout.connect(loop.quit)
+        check.start()
+        deadline.start()
+        loop.exec()
+        check.stop()
+        deadline.stop()
+        assert predicate()
 
     root = tmp_path / "Collection"
     deep = root / "One" / "Two"
@@ -376,7 +391,7 @@ def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp
                 active += 1
                 peak = max(peak, active)
             try:
-                assert release.wait(12)
+                assert release.wait(20)
                 return operation(*args)
             finally:
                 with lock:
@@ -388,13 +403,13 @@ def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp
     win = MainWindow()
     try:
         tab = load_window(win, root, monkeypatch)
-        wait_for(lambda: peak == 2)
+        wait_in_event_loop(lambda: peak == 2)
         tick = Event()
         QTimer.singleShot(0, tick.set)
-        wait_for(tick.is_set)
+        wait_in_event_loop(tick.is_set)
         release.set()
-        wait_for(lambda: any("Вложенный" in shot.catalog.metadata_titles.values()
-                             for shot in tab.snapshots.values()))
+        wait_in_event_loop(lambda: any("Вложенный" in shot.catalog.metadata_titles.values()
+                                       for shot in tab.snapshots.values()))
         assert peak == 2
     finally:
         release.set()
