@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from queue import Empty, SimpleQueue
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 from time import time_ns
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -12,6 +12,7 @@ from PySide6.QtGui import QImage, QPixmap
 
 from .. import core
 from ..comics_covers import RETRY_NS, CoverCache, CoverResult, Request
+from ..comics_folder_covers import FolderCovers, FolderRequest, UserCovers
 
 MAX_WORKERS = 2
 MAX_VISIBLE = 128
@@ -27,6 +28,10 @@ class CoverLoader(QObject):
         super().__init__(view)
         self.view = view
         self.cache = CoverCache(core.data_dir() / "comics-covers")
+        self.user_covers = UserCovers(core.data_dir() / "comics-user-covers")
+        self.folder_covers = FolderCovers(self.cache, self.user_covers)
+        self.slots = BoundedSemaphore(MAX_WORKERS)
+        self.editing = False
         self.timer = QTimer(self, interval=35)
         self.timer.timeout.connect(self._pump)
         self.rows = []
@@ -58,6 +63,13 @@ class CoverLoader(QObject):
         self.retry_dates[source_id] = time_ns()
         self.misses.clear()
 
+    def cover_edited(self, folder_id):
+        for key in list(self.images):
+            if isinstance(key, tuple) and key[1] == folder_id:
+                del self.images[key]
+        self.reset(self.rows, self.blocked)
+        self.view.viewport().update()
+
     def _recent_miss(self, key):
         retry_at = self.misses.get(key)
         if retry_at is None:
@@ -67,13 +79,15 @@ class CoverLoader(QObject):
         del self.misses[key]
         return False
 
-    def _request(self, row) -> Request | None:
+    def _request(self, row) -> Request | FolderRequest | None:
         if not 0 <= row < len(self.rows):
             return None
         card = self.rows[row]
         entry = card.entry
-        if entry.is_folder or not entry.id or card.source.id in self.blocked:
+        if not entry.id or card.source.id in self.blocked:
             return None
+        if entry.is_folder:
+            return FolderRequest(card.source, entry, card.catalog) if card.catalog is not None else None
         return Request(card.source, entry)
 
     def pixmap(self, row):
@@ -142,28 +156,47 @@ class CoverLoader(QObject):
                     self.images.popitem(last=False)
                 self.changed.emit(row)
 
-        if self.view.isVisible():
+        if self.view.isVisible() and not self.editing:
             while len(self.pending) < MAX_WORKERS:
+                if not self.slots.acquire(blocking=False):
+                    break
                 next_cover = self._next()
                 if not next_cover:
+                    self.slots.release()
                     break
                 row, request = next_cover
                 key = request.key
                 self.pending[key] = (row, self.cancelled)
                 retry = self.retry_dates.get(request.source.id, 0)
-                try:
-                    Thread(target=self._work, args=(request, key, self.cancelled, retry), daemon=True).start()
-                except RuntimeError:
+                if not self._launch(self._work, request, key, self.cancelled, retry):
                     self.results.put((key, CoverResult(QImage())))
         if not self.pending and (not self.view.isVisible() or self.cursor >= len(self.rows) and not self.visible):
             self.timer.stop()
 
     def _work(self, request, key, cancelled, retry):
         try:
-            result = self.cache.load(request, cancelled, retry)
+            provider = self.folder_covers if isinstance(request, FolderRequest) else self.cache
+            result = provider.load(request, cancelled, retry)
         except Exception:
             result = CoverResult(QImage())
         self.results.put((key, result))
+
+    def start_preview(self, task):
+        return not self.closed and self.slots.acquire(blocking=False) and self._launch(task)
+
+    def _launch(self, task, *args):
+        def run():
+            try:
+                task(*args)
+            finally:
+                self.slots.release()
+
+        try:
+            Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            self.slots.release()
+            return False
+        return True
 
     def shutdown(self):
         self.closed = True
