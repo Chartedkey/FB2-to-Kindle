@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb2kindle import comics_covers as covers, comics_folder_covers as folders, comics_index, comics_locations
 from fb2kindle.comics_catalog import ROOT
 from fb2kindle.ui.comics_folder_cover_dialog import FolderCoverDialog
-from fb2kindle.ui.comics_tab import COVER_ROLE
+from fb2kindle.ui.comics_tab import COVER_ROLE, Card
 from fb2kindle.ui.main_window import MainWindow
 from test_comics import app, capture, click_card, wait_for
 from test_comics_covers import archive, color, illustrated_cover, load_window, picture
@@ -307,23 +307,23 @@ def test_removed_candidate_does_not_return_as_offline_cover(library):
     assert resolver.load(request(index.refresh(shot.source, Event())), Event()).image.isNull()
 
 
-def test_picker_paginates_without_loading_unselected_covers(app, tmp_path, monkeypatch):
-    root = tmp_path / "Collection"
+def test_picker_paginates_without_loading_unselected_covers(library, monkeypatch):
+    root, index, source, _, _, _ = library
     folder = root / "Series"
     folder.mkdir(parents=True)
     for i in range(50):
         (folder / f"Issue {i + 1}.cbz").touch()
-    win = MainWindow()
-    dialog = None
-    try:
-        tab = load_window(win, root, monkeypatch)
-        wait_for(lambda: not tab.covers.timer.isActive())
+    snapshot = index.refresh(source, Event())
 
+    entry = request(snapshot).entry
+    win = MainWindow()
+    loader = win.comics_tab.covers
+    dialog = FolderCoverDialog(win, loader, Card(entry, snapshot.source, catalog=snapshot.catalog))
+    try:
         def unexpected(*_):
             pytest.fail("A page of titles should not decode covers before selection")
 
-        monkeypatch.setattr(tab.covers, "start_preview", unexpected)
-        dialog = FolderCoverDialog(tab, tab.covers, tab.model.entries[0])
+        monkeypatch.setattr(loader, "start_preview", unexpected)
         assert dialog.list.count() == 24 and not dialog.back.isEnabled()
         dialog.forward.click()
         assert dialog.list.item(0).text() == "Issue 25"
@@ -332,6 +332,5 @@ def test_picker_paginates_without_loading_unselected_covers(app, tmp_path, monke
         dialog.back.click()
         assert dialog.list.item(0).text() == "Issue 25"
     finally:
-        if dialog is not None:
-            dialog.close()
+        dialog.close()
         win.close()
