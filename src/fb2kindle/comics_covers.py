@@ -130,7 +130,7 @@ def _open_local_file(source: Source, relative: Path):
         path, info = _windows_local_path(source, relative)
         if not stat.S_ISREG(info.st_mode):
             raise CoverUnavailable("Not a regular file")
-        stream = path.open("rb")
+        stream = comics_locations.windows_open_readonly(path)
     else:
         directory = _open_local_directory(source, relative.parts[:-1])
         try:

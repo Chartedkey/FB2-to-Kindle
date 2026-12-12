@@ -20,7 +20,7 @@ from fb2kindle.comics_metadata_store import MetadataStore
 from fb2kindle.ui import comics_cover_loader
 from fb2kindle.ui.comics_tab import COVER_ROLE
 from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for
+from test_comics import app, capture, click_card, wait_for, wait_for_events
 
 
 def picture(color="red", format="PNG", size=(400, 600)):
@@ -367,6 +367,7 @@ def test_real_covers_are_displayed_and_cached(app, tmp_path, monkeypatch):
         assert tab.model.index(0, 0).data(COVER_ROLE) is None
         capture(win, "16-comics-cbz-covers.png")
         wait_for(lambda: not tab.covers.timer.isActive())
+        wait_for_events(lambda: tab.metadata.timer.interval() == 60_000 and not tab.metadata.pending)
         root.rename(tmp_path / "Недоступная коллекция")
         tab.refresh.click()
         wait_for(lambda: not tab.jobs)

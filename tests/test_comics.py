@@ -102,6 +102,24 @@ def wait_for(predicate):
     pytest.fail("Timed out waiting for the comics catalog")
 
 
+def wait_for_events(predicate):
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    if predicate():
+        return
+    loop = QEventLoop()
+    check = QTimer(interval=15)
+    check.timeout.connect(lambda: loop.quit() if predicate() else None)
+    deadline = QTimer(singleShot=True, interval=15_000)
+    deadline.timeout.connect(loop.quit)
+    check.start()
+    deadline.start()
+    loop.exec()
+    check.stop()
+    deadline.stop()
+    assert predicate(), "Timed out waiting for the Qt event loop"
+
+
 def click_card(tab, row):
     index = tab.model.index(row, 0)
     wait_for(lambda: tab.grid.visualRect(index).isValid())

@@ -16,7 +16,7 @@ from fb2kindle.comics_folder_covers import UserCovers
 from fb2kindle.comics_metadata_store import BATCH_SIZE, MetadataStore
 from fb2kindle.ui.comics_issue_details import IssueDetails
 from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, wait_for
+from test_comics import app, capture, wait_for, wait_for_events
 from test_comics_covers import archive, load_window, picture
 
 
@@ -356,22 +356,7 @@ def test_plans_visible_ids_and_isolates_sources(library):
 def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp_path, monkeypatch):
     from threading import Lock
 
-    from PySide6.QtCore import QEventLoop, QTimer
-
-    def wait_in_event_loop(predicate):
-        if predicate():
-            return
-        loop = QEventLoop()
-        check = QTimer(interval=15)
-        check.timeout.connect(lambda: loop.quit() if predicate() else None)
-        deadline = QTimer(singleShot=True, interval=15_000)
-        deadline.timeout.connect(loop.quit)
-        check.start()
-        deadline.start()
-        loop.exec()
-        check.stop()
-        deadline.stop()
-        assert predicate()
+    from PySide6.QtCore import QTimer
 
     root = tmp_path / "Collection"
     deep = root / "One" / "Two"
@@ -403,14 +388,26 @@ def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp
     win = MainWindow()
     try:
         tab = load_window(win, root, monkeypatch)
-        wait_in_event_loop(lambda: peak == 2)
+        wait_for_events(lambda: peak == 2)
         tick = Event()
         QTimer.singleShot(0, tick.set)
-        wait_in_event_loop(tick.is_set)
+        wait_for_events(tick.is_set)
         release.set()
-        wait_in_event_loop(lambda: any("Вложенный" in shot.catalog.metadata_titles.values()
-                                       for shot in tab.snapshots.values()))
+        wait_for_events(lambda: any("Вложенный" in shot.catalog.metadata_titles.values()
+                                    for shot in tab.snapshots.values()))
         assert peak == 2
     finally:
         release.set()
         win.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses Windows file sharing")
+def test_windows_archive_read_allows_a_file_rename(library):
+    root, index, source, store = library
+    path = put(root)
+    index.refresh(source, Event())
+    job, = store.plan()
+    with covers._open_local_archive(job.request) as opened:
+        moved = path.rename(root / "Moved.cbz")
+        assert opened.read(2) == b"PK"
+    assert moved.is_file() and not path.exists()
