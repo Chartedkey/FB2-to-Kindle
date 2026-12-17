@@ -2,6 +2,7 @@
 
     python tools/get_fbc.py fbc            # последняя версия для Windows amd64
     python tools/get_fbc.py fbc linux      # для тестов на Linux
+    python tools/get_fbc.py fbc windows v2.1.1  # заданный выпуск
 """
 
 import io
@@ -12,7 +13,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-API = "https://api.github.com/repos/rupor-github/fb2cng/releases/latest"
+API = "https://api.github.com/repos/rupor-github/fb2cng/releases"
 
 
 def get(url: str, accept: str = "") -> bytes:
@@ -29,7 +30,8 @@ def get(url: str, accept: str = "") -> bytes:
 def main() -> int:
     dest = Path(sys.argv[1] if len(sys.argv) > 1 else "fbc")
     platform = sys.argv[2] if len(sys.argv) > 2 else "windows"
-    info = json.loads(get(API, "application/vnd.github+json"))
+    release = f"tags/{sys.argv[3]}" if len(sys.argv) > 3 else "latest"
+    info = json.loads(get(f"{API}/{release}", "application/vnd.github+json"))
     name = f"fbc-{platform}-amd64.zip"
     asset = next((a for a in info["assets"] if a["name"] == name), None)
     if not asset:

@@ -106,8 +106,9 @@ def main():
         installed = work / "Мои программы" / "FB2 Kindle"
         shutil.copytree(old_app, installed)
         old_exe, new_exe, installed_exe = old_app / "FB2 Kindle.exe", new_app / "FB2 Kindle.exe", installed / "FB2 Kindle.exe"
-        assert digest(old_app / "fbc/fbc.exe") == digest(new_app / "fbc/fbc.exe")
-        checked("Конвертер одинаков в обеих версиях", sha256=digest(old_app / "fbc/fbc.exe"))
+        old_converter = digest(old_app / "fbc/fbc.exe")
+        new_converter = digest(new_app / "fbc/fbc.exe")
+        assert digest(installed / "fbc/fbc.exe") == old_converter
         appdata = work / "Данные приложения"
         temp = work / "Временные файлы"
         appdata.mkdir(); temp.mkdir()
@@ -154,6 +155,10 @@ def main():
         stop(installed_exe)
         screenshot(installed_exe, report_path.parent / f"13-upgraded-{__version__}.png", env)
         assert digest(installed_exe) == digest(new_exe)
+        assert digest(installed / "fbc/fbc.exe") == new_converter
+        assert digest(old_app / "fbc/fbc.exe") == old_converter
+        checked("Обновление установило конвертер новой сборки и сохранило старую копию",
+                old_sha256=old_converter, new_sha256=new_converter)
         settings_unchanged(data / "settings.json", expected)
         assert digest(data / "conversions.json") == conversions_before
         assert digest(ready) == output_before
