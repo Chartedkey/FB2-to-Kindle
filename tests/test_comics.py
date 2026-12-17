@@ -121,7 +121,7 @@ def wait_for_events(predicate):
 
 
 def click_card(tab, row):
-    index = tab.model.index(row, 0)
+    index = tab.model.card_index(row)
     wait_for(lambda: tab.grid.visualRect(index).isValid())
     QTest.mouseClick(tab.grid.viewport(), Qt.MouseButton.LeftButton, pos=tab.grid.visualRect(index).center())
 
@@ -154,7 +154,7 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         tab.add.click()
         wait_for(lambda: not tab.jobs)
         assert core.Settings.load().comics_root == str(root), tab.message.text()
-        wait_for(lambda: tab.grid.visualRect(tab.model.index(4, 0)).isValid())
+        wait_for(lambda: tab.grid.visualRect(tab.model.card_index(4)).isValid())
         capture(win, "13-comics-catalog.png")
         click_card(tab, 0)
         click_card(tab, 0)
@@ -199,7 +199,7 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         assert [card.entry.id for card in tab.model.entries] == ids
         assert all(card.entry.availability is Availability.LAST_KNOWN for card in tab.model.entries)
         assert all(card.entry.last_known_present for card in tab.model.entries)
-        assert "состояние не проверено" in tab.model.index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
+        assert "состояние не проверено" in tab.model.card_index(0).data(Qt.ItemDataRole.ToolTipRole)
         disconnected.rename(root)
         tab.refresh.click()
         wait_for(lambda: not tab.jobs)
@@ -914,7 +914,7 @@ def test_source_manager_and_combined_catalog(app, tmp_path, monkeypatch):
         assert [card.title for card in cards[:2]] == ["Избранное", "Избранное"]
         assert [card.caption for card in cards[:2]] == ["Графические романы", "Манга"]
         assert [card.title for card in cards[2:]] == ["Восток 2", "Восток 10", "Север 2", "Север 10"]
-        wait_for(lambda: tab.grid.visualRect(tab.model.index(5, 0)).isValid())
+        wait_for(lambda: tab.grid.visualRect(tab.model.card_index(5)).isValid())
         capture(win, "15-comics-unified.png")
         click_card(tab, 1)
         assert tab.source_id == second_id and [card.title for card in tab.model.entries] == ["Восток"]

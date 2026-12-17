@@ -114,7 +114,7 @@ class CoverLoader(QObject):
                 self.timer.start()
 
     def _on_screen(self, row):
-        index = self.view.model().index(row, 0)
+        index = self.view.model().card_index(row)
         return index.isValid() and self.view.visualRect(index).intersects(self.view.viewport().rect())
 
     def _next(self):
