@@ -280,6 +280,7 @@ def test_schema3_migration_and_manual_covers(library, monkeypatch, fail):
     original = manual._file(folder_id).read_bytes()
     with sqlite3.connect(index.path) as db:
         db.execute("DROP TABLE comicinfo")
+        db.execute("ALTER TABLE entries DROP COLUMN format")
         db.execute("PRAGMA user_version=3")
     saved = index.path.read_bytes()
     if fail:

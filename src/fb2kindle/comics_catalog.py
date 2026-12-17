@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -12,6 +13,9 @@ from pathlib import Path
 from threading import Event
 
 ROOT = Path(".")
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+ARCHIVE_SUFFIXES = (".cbz", ".cbr", ".zip")
+MAX_PAGE_FOLDER_ENTRIES = 4096
 NUMBERS = re.compile(r"([0-9]+)")
 
 
@@ -30,6 +34,7 @@ class Entry:
     id: str | None = None
     availability: Availability = Availability.PRESENT
     last_known_present: bool = True
+    format: str = "cbz"
 
     @property
     def available(self) -> bool:
@@ -37,7 +42,7 @@ class Entry:
 
     @property
     def title(self) -> str:
-        return self.path.name if self.is_folder else self.path.stem
+        return self.path.name if self.is_folder or self.format == "pages" else self.path.stem
 
 
 @dataclass(frozen=True)
@@ -135,11 +140,26 @@ def _is_link(info: os.stat_result) -> bool:
     )
 
 
+def page_file(name: str) -> bool:
+    return not name.startswith(".") and Path(name).suffix.casefold() in IMAGE_SUFFIXES
+
+
+def page_revision(pages):
+    digest = hashlib.sha256()
+    size = 0
+    for name, info in sorted(pages.items()):
+        size += info.st_size
+        digest.update(os.fsencode(name) + bytes(1))
+        digest.update(f"{info.st_size}:{info.st_mtime_ns};".encode("ascii"))
+    return size, int.from_bytes(digest.digest()[:8], "big") >> 1
+
+
 def scan(root: Path, cancelled: Event) -> Catalog:
     catalog = Catalog()
     pending = [ROOT]
     visited = set()
     root_identity = None
+    page_folders = {}
     while pending and not cancelled.is_set():
         folder = pending.pop()
         path = root / folder
@@ -158,16 +178,20 @@ def scan(root: Path, cancelled: Event) -> Catalog:
                 continue
             visited.add(identity)
             complete = True
+            pictures = {}
+            position = 0
             with os.scandir(path) as children:
                 if folder == ROOT:
                     catalog.root_accessible = True
-                for child in children:
+                for position, child in enumerate(children, 1):
                     if cancelled.is_set():
                         return catalog
                     relative = folder / child.name
                     try:
                         is_folder = child.is_dir(follow_symlinks=False)
-                        if not is_folder and not child.name.lower().endswith(".cbz"):
+                        extension = Path(child.name).suffix.casefold()
+                        is_page = position <= MAX_PAGE_FOLDER_ENTRIES and page_file(child.name)
+                        if not is_folder and extension not in ARCHIVE_SUFFIXES and not is_page:
                             continue
                         child_info = child.stat(follow_symlinks=False)
                         if _is_link(child_info):
@@ -176,12 +200,20 @@ def scan(root: Path, cancelled: Event) -> Catalog:
                             pending.append(relative)
                             entries.append(Entry(relative, True, modified_ns=child_info.st_mtime_ns))
                         elif stat.S_ISREG(child_info.st_mode):
-                            entries.append(Entry(relative, False, child_info.st_size, child_info.st_mtime_ns))
+                            if extension in ARCHIVE_SUFFIXES:
+                                entries.append(Entry(relative, False, child_info.st_size, child_info.st_mtime_ns,
+                                                     format=extension[1:]))
+                            elif is_page:
+                                pictures[child.name] = child_info
                     except OSError:
                         catalog.inaccessible.add(relative)
                         complete = False
             if complete:
                 catalog.completed_folders.add(folder)
+                has_pages = any(re.sub(r"[\s_.-]+", "", Path(name).stem.casefold()) not in
+                                {"cover", "folder", "frontcover", "обложка"} for name in pictures)
+                if not entries and position <= MAX_PAGE_FOLDER_ENTRIES and has_pages:
+                    page_folders[folder] = Entry(folder, False, *page_revision(pictures), format="pages")
         except (OSError, ValueError):
             catalog.inaccessible.add(folder)
         entries.sort(key=sort_key)
@@ -194,4 +226,13 @@ def scan(root: Path, cancelled: Event) -> Catalog:
         except OSError:
             catalog.inaccessible.add(ROOT)
             catalog.root_accessible = False
+    if not cancelled.is_set():
+        if ROOT in page_folders:
+            catalog.folders[ROOT].append(page_folders.pop(ROOT))
+        for path in page_folders:
+            catalog.folders.pop(path)
+        for parent in {path.parent for path in page_folders}:
+            children = catalog.folders[parent]
+            children[:] = [page_folders.get(entry.path, entry) for entry in children]
+            children.sort(key=sort_key)
     return catalog

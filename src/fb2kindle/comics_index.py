@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
 from uuid import uuid4
@@ -17,7 +17,7 @@ from . import comics_catalog, comics_locations
 from .comics_catalog import ROOT, Availability, Catalog, Entry, sort_key
 from .comics_locations import Location
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 METADATA_PARSER_VERSION = 1
 SOURCE_TYPES = {"comics": "Комиксы", "manga": "Манга", "mixed": "Смешанная коллекция"}
 APPLICATION_ID = 0x46424349  # FBCI
@@ -77,11 +77,11 @@ class ComicsIndex:
                         # A cancelled source selection must not roll back the schema.
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
-                    elif application != APPLICATION_ID or version not in (1, 2, 3, SCHEMA_VERSION):
+                    elif application != APPLICATION_ID or version not in (1, 2, 3, 4, SCHEMA_VERSION):
                         raise UnsupportedIndex("Неизвестный формат или версия базы comics.sqlite3.")
                     if create and db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Повреждена база comics.sqlite3.")
-                    if version in (1, 2, 3):
+                    if version in (1, 2, 3, 4):
                         if not create:
                             raise UnsupportedIndex("Откройте вкладку для обновления версии базы comics.sqlite3.")
                         self._backup()
@@ -97,7 +97,7 @@ class ComicsIndex:
         # holds a reserved lock, before any schema change is made.
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as original:
             version, = original.execute("PRAGMA user_version").fetchone()
-            next_schema = 3 if version < 3 else 4
+            next_schema = max(3, version + 1)
             with tempfile.NamedTemporaryFile(dir=self.path.parent,
                                              prefix=f"{self.path.stem}.before-v{next_schema}-",
                                              suffix=".tmp", delete=False) as file:
@@ -113,7 +113,9 @@ class ComicsIndex:
     def _migrate(db, version):
         if version < 3:
             ComicsIndex._migrate_sources(db, version)
-        ComicsIndex._create_metadata(db)
+        if version < 4:
+            ComicsIndex._create_metadata(db)
+        db.execute("ALTER TABLE entries ADD COLUMN format TEXT NOT NULL DEFAULT 'cbz'")
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
@@ -172,6 +174,7 @@ class ComicsIndex:
                 modified_ns INTEGER,
                 present INTEGER NOT NULL CHECK (present IN (0, 1)),
                 seen_generation INTEGER NOT NULL,
+                format TEXT NOT NULL DEFAULT 'cbz',
                 UNIQUE (source_id, relative_path, kind)
             )
         """)
@@ -347,7 +350,7 @@ class ComicsIndex:
 
     @staticmethod
     def _snapshot(db, row) -> Snapshot:
-        count = db.execute("SELECT COUNT(*) FROM entries WHERE source_id=? AND kind='cbz' AND present=1",
+        count = db.execute("SELECT COUNT(*) FROM entries WHERE source_id=? AND present=1 AND (kind='cbz' OR format='pages')",
                            (row["id"],)).fetchone()[0]
         source = Source(row["id"], row["root"], row["scan_result"], row["name"], row["kind"], bool(row["active"]),
                         row["scanned_at_ns"], count, row["resolved_key"], row["volume_path"],
@@ -368,15 +371,17 @@ class ComicsIndex:
                 WHERE e.source_id=?
                 """, (METADATA_PARSER_VERSION, source.id)):
             path = Path(record["relative_path"])
-            is_folder = record["kind"] == "folder"
+            is_folder = record["kind"] == "folder" and record["format"] != "pages"
             present = bool(record["present"])
+            if not present and (path == ROOT or record["format"] == "zip"):
+                continue
             # Schema 1 cannot identify which records a partial scan confirmed.
             confirmed = record["seen_generation"] == applied if applied is not None else source.scan_result == "complete"
             availability = Availability.LAST_KNOWN
             if confirmed and source.verification == "verified" and path not in errors:
                 availability = Availability.PRESENT if present else Availability.ABSENT
             entry = Entry(path, is_folder, record["size_bytes"], record["modified_ns"], record["id"],
-                          availability, present)
+                          availability, present, record["format"])
             if record["metadata_title"] and present:
                 catalog.metadata_titles[entry.id] = record["metadata_title"]
             if present and (record["metadata_number"] or record["metadata_language"]):
@@ -406,10 +411,27 @@ class ComicsIndex:
         if state == "verified":
             try:
                 catalog = comics_catalog.scan(Path(source.root), cancelled)
+                self._filter_image_zips(replace(source, verification=state), catalog, cancelled)
             except (OSError, ValueError):
                 catalog = Catalog(inaccessible={ROOT})
         self.finish_scan(source, generation, catalog, cancelled, verification=state)
         return self.read(source.id)
+
+    @staticmethod
+    def _filter_image_zips(source, catalog, cancelled):
+        from .comics_covers import is_image_zip, Request
+
+        for children in catalog.folders.values():
+            kept = []
+            for child in children:
+                if cancelled.is_set():
+                    return
+                status = is_image_zip(Request(source, child)) if child.format == "zip" else True
+                if status:
+                    kept.append(child)
+                elif status is None:
+                    catalog.inaccessible.add(child.path)
+            children[:] = kept
 
     def start_scan(self, source: Source, cancelled: Event) -> int | None:
         with self._connection(write=True) as db:
@@ -441,15 +463,16 @@ class ComicsIndex:
                 result = "partial" if errors else "complete"
             if result != "unavailable":
                 entries = (
-                    (uuid4().hex, source.id, entry.path.as_posix(), "folder" if entry.is_folder else "cbz",
-                     entry.title, entry.size, entry.modified_ns, generation)
+                    (uuid4().hex, source.id, entry.path.as_posix(),
+                     "folder" if entry.is_folder or entry.format == "pages" else "cbz",
+                     entry.title, entry.size, entry.modified_ns, generation, entry.format)
                     for children in catalog.folders.values() for entry in children
                 )
                 db.executemany("""
-                    INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(source_id, relative_path, kind) DO UPDATE SET
                         title=excluded.title, size_bytes=excluded.size_bytes, modified_ns=excluded.modified_ns,
-                        present=1, seen_generation=excluded.seen_generation
+                        present=1, seen_generation=excluded.seen_generation, format=excluded.format
                 """, entries)
                 if result == "complete":
                     db.execute("UPDATE entries SET present=0, seen_generation=? WHERE source_id=? AND seen_generation<>?",

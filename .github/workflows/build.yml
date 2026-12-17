@@ -26,6 +26,24 @@ jobs:
       - name: Зависимости
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Поддержка RAR для Windows
+        shell: pwsh
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP "archive-runtime"
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libarchive[core]:x64-windows" --classic "--x-install-root=$installed"
+          if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать libarchive" }
+          $root = Join-Path $installed "x64-windows"
+          $dll = Get-ChildItem (Join-Path $root "bin") -File | Where-Object { $_.Name -in "archive.dll", "libarchive.dll" } | Select-Object -First 1
+          if (-not $dll) { throw "DLL libarchive отсутствует" }
+          "LIBARCHIVE=$($dll.FullName)" >> $env:GITHUB_ENV
+          "ARCHIVE_RUNTIME=$root" >> $env:GITHUB_ENV
+
+      - name: Версия приложения
+        shell: pwsh
+        run: |
+          $ver = python tools/make_version_info.py
+          "VERSION=$ver" >> $env:GITHUB_ENV
+
       - name: Конвертер fb2cng (официальная сборка)
         run: python tools/get_fbc.py fbc windows
         env:
@@ -37,15 +55,13 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QT_QPA_FONTDIR: C:\Windows\Fonts
 
-      - name: Интернет — Википедия и GitHub (не блокирует сборку)
-        continue-on-error: true
+      - name: Интернет — Википедия и GitHub
+        continue-on-error: ${{ env.VERSION != '2.5.0' }}
         run: python -m pytest -v -s tests/test_network.py
 
       - name: Сборка exe
         shell: pwsh
         run: |
-          $ver = python tools/make_version_info.py
-          "VERSION=$ver" >> $env:GITHUB_ENV
           python -m PyInstaller --noconfirm FB2Kindle.spec
 
       - name: Проверка exe
@@ -119,7 +135,7 @@ jobs:
           retention-days: 30
 
       - name: Настоящее обновление с 2.1.0, возврат и сохранность истории
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || env.VERSION == '2.5.0'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

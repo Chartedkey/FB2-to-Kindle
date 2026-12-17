@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from html import escape
+from pathlib import Path
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextLayout, QTextOption
@@ -46,9 +47,10 @@ class Card:
 
     @property
     def title(self):
+        fallback = self.entry.title or Path(self.source.root).name
         if self.catalog and not self.entry.is_folder:
-            return self.catalog.metadata_titles.get(self.entry.id, self.entry.title)
-        return self.entry.title
+            return self.catalog.metadata_titles.get(self.entry.id, fallback)
+        return fallback
 
     @property
     def summary(self):

@@ -18,7 +18,7 @@ BATCH_SIZE = 8
 MAX_FIELDS_BYTES = 48 * 1024
 ELIGIBLE_SOURCE = """
     s.active=1 AND s.verification='verified' AND s.identity_key<>''
-    AND e.kind='cbz' AND e.present=1 AND e.seen_generation=s.applied_generation
+    AND e.kind='cbz' AND e.format IN ('cbz','zip') AND e.present=1 AND e.seen_generation=s.applied_generation
     AND e.size_bytes IS NOT NULL AND e.modified_ns IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM json_each(s.scan_errors) x WHERE x.value=e.relative_path)
 """
@@ -74,7 +74,7 @@ class MetadataStore:
         with self.index._connection() as db:
             rows = db.execute(f"""
                 SELECT e.rowid AS sequence, e.id AS entry_id, e.relative_path, e.size_bytes, e.modified_ns,
-                       s.*, m.attempt_id
+                       e.format, s.*, m.attempt_id
                 FROM entries e JOIN sources s ON s.id=e.source_id
                 LEFT JOIN comicinfo m ON m.entry_id=e.id
                 WHERE {" AND ".join(conditions)}
@@ -85,7 +85,8 @@ class MetadataStore:
             source = Source(row["id"], row["root"], row["scan_result"], row["name"], row["kind"],
                             True, row["scanned_at_ns"], 0, row["resolved_key"], row["volume_path"],
                             row["identity_key"], row["verification"])
-            entry = Entry(Path(row["relative_path"]), False, row["size_bytes"], row["modified_ns"], row["entry_id"])
+            entry = Entry(Path(row["relative_path"]), False, row["size_bytes"], row["modified_ns"], row["entry_id"],
+                          format=row["format"])
             jobs.append(Job(row["sequence"], Request(source, entry), row["generation"],
                             row["applied_generation"], row["attempt_id"]))
         return jobs
