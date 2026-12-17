@@ -46,15 +46,22 @@ def folder_thumbnail(request, cancelled):
         if not 0 < size <= min(covers.MAX_IMAGE_BYTES, budget):
             continue
         budget -= size
-        with covers._open_local_file(request.source, request.entry.path / name) as stream:
-            fingerprint = covers._fingerprint(pages[name])
-            if fingerprint != covers._fingerprint(os.fstat(stream.fileno())):
+        relative = request.entry.path / name
+        with covers._open_local_file(request.source, relative) as stream:
+            opened = os.fstat(stream.fileno())
+            fingerprint = covers._fingerprint(opened)
+            # Windows DirEntry.stat() does not report the file ID. Compare
+            # the listing's revision, then compare identities from open files.
+            if (opened.st_size, opened.st_mtime_ns) != (size, pages[name].st_mtime_ns):
                 raise covers.CoverUnavailable("Page changed after listing")
             data = stream.read(size + 1)
             if len(data) != size or fingerprint != covers._fingerprint(os.fstat(stream.fileno())):
                 raise covers.CoverUnavailable("Page changed during reading")
         image = covers._decode(data)
         if not image.isNull():
+            with covers._open_local_file(request.source, relative) as current:
+                if fingerprint != covers._fingerprint(os.fstat(current.fileno())):
+                    raise covers.CoverUnavailable("Page replaced during reading")
             _pages(request, cancelled)
             return image
     return QImage()

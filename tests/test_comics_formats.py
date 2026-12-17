@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fb2kindle import comics_covers as covers, comics_index, core
+from fb2kindle import comics_covers as covers, comics_index, comics_pages, core
 from fb2kindle.comics_catalog import ROOT
 from fb2kindle.ui.main_window import MainWindow
 from test_comics import app, capture, click_card, wait_for_events
@@ -51,6 +51,8 @@ def test_mixed_formats_keep_hierarchy_and_show_real_covers(app, tmp_path, monkey
         capture(win, "29-comics-formats-series.png")
         click_card(tab, 0)
         assert [card.title for card in tab.model.entries] == ["Vol.01"]
+        wait_for_events(lambda: tab.covers.pixmap(0) is not None)
+        assert color(tab.covers.pixmap(0).toImage()) == "red"
         click_card(tab, 0)
         wait_for_events(lambda: all(tab.covers.pixmap(i) for i in range(3)))
         assert [card.entry.format for card in tab.model.entries] == ["zip", "cbr", "cbz"]
@@ -90,6 +92,7 @@ def test_v4_migration_preserves_ids_and_page_folder_revisions(app, tmp_path):
     assert issue.id == previous["Volume 1"]
     assert second.catalog.summaries[ROOT].issues == 2
     assert next(entry.id for entry in second.catalog.folders[ROOT] if entry.format == "cbz") == previous["Issue 1"]
+    assert color(comics_pages.folder_thumbnail(covers.Request(second.source, issue), Event())) == "red"
     cache = covers.CoverCache(core.data_dir() / "revision-check")
     assert color(cache.load(covers.Request(second.source, issue), Event()).image) == "red"
     page.write_bytes(picture("blue", size=(10, 10)))
