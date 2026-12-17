@@ -18,7 +18,7 @@ from uuid import UUID
 from PySide6.QtGui import QImage
 
 from . import comics_covers as covers, comics_locations
-from .comics_catalog import Availability, Catalog, Entry
+from .comics_catalog import ROOT, Availability, Catalog, Entry
 from .comics_index import Source
 
 MAX_ISSUES = 12
@@ -70,9 +70,17 @@ def indexed_issues(catalog: Catalog, folder: Path, limit: int | None = None):
 
 @contextmanager
 def _directory_entries(source: Source, path: Path):
-    covers._check_local_path(source, path)
+    if path == ROOT:
+        if not covers._same_source(source):
+            raise covers.CoverUnavailable("The source changed")
+    else:
+        covers._check_local_path(source, path)
     if os.name == "nt":
-        local, info = covers._windows_local_path(source, path)
+        if path == ROOT:
+            local = Path(source.root)
+            info = local.stat()
+        else:
+            local, info = covers._windows_local_path(source, path)
         expected = str(PureWindowsPath(source.volume_path, *path.parts))
         final = comics_locations._windows_volume_path(local)
         if not stat.S_ISDIR(info.st_mode) or ntpath.normcase(final) != ntpath.normcase(expected):

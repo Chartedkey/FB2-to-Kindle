@@ -142,7 +142,7 @@ class ComicsTab(QWidget):
         empty_heading = bold("Добавьте папку с комиксами")
         empty_heading.setObjectName("comicsEmptyTitle")
         for label in (empty_heading,
-                      muted("Здесь появятся выпуски CBZ и вложенные коллекции."),
+                      muted("Здесь появятся выпуски, тома и вложенные коллекции."),
                       muted("Исходные файлы останутся на своих местах.")):
             label.setWordWrap(True)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -467,7 +467,7 @@ class ComicsTab(QWidget):
             if not message and any(not item.entry.available for item in self.model.entries):
                 message = "Некоторые записи отсутствуют или их состояние не проверено."
             elif not message and active and not self.model.entries:
-                message = "В этой папке пока нет файлов CBZ или вложенных папок."
+                message = "В этой папке пока нет выпусков или вложенных папок."
         self.message.setText(message)
         self.message.setVisible(bool(message))
         self._update_dialog()

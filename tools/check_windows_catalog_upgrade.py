@@ -1,4 +1,4 @@
-"""Регрессия 2.2.0: обновление с уже частично загруженным каталогом."""
+"""Обновление опубликованной версии с уже частично загруженным каталогом."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,8 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ('old-zip', 'new-zip', 'work-dir', 'report'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--old-version', default='2.2.0')
+    parser.add_argument('--same-converter', action='store_true')
     args = parser.parse_args()
     if os.name != 'nt':
         raise SystemExit('Требуется Windows')
@@ -26,11 +28,16 @@ def main():
     work.mkdir(parents=True)
     report_path = args.report.resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report = {'source_version': '2.2.0', 'target_version': __version__, 'success': False}
+    old_version = args.old_version
+    report = {'source_version': old_version, 'target_version': __version__, 'success': False}
     installed_exe = None
     try:
-        old_app = extract(args.old_zip.resolve(), work / '2.2.0')
+        old_app = extract(args.old_zip.resolve(), work / 'Старая версия')
         new_app = extract(args.new_zip.resolve(), work / __version__)
+        if args.same_converter:
+            converter = digest(old_app / 'fbc/fbc.exe')
+            assert converter == digest(new_app / 'fbc/fbc.exe'), 'В новой сборке изменился fb2cng'
+            report['converter_sha256'] = converter
         installed = work / 'Программа с каталогом'
         shutil.copytree(old_app, installed)
         installed_exe = installed / 'FB2 Kindle.exe'
@@ -57,7 +64,7 @@ def main():
             for key, value in [('collection_index', 2), ('article_index', 1), ('enabled', False), ('weekly', False)]:
                 db.execute('INSERT INTO state VALUES (?,?)', (key, json.dumps(value)))
         db.close()
-        screenshot(installed_exe, report_path.parent / '18-old-partial-catalog.png', env)
+        screenshot(installed_exe, report_path.parent / f'18-old-{old_version}-partial-catalog.png', env)
         before_history = read_entry(history.path, entry.key)
         result = subprocess.run([str(installed_exe), '--apply-update', str(args.new_zip.resolve())], env=env,
                                 cwd=installed, timeout=90)
@@ -72,9 +79,11 @@ def main():
                 break
             time.sleep(1)
         else:
-            raise AssertionError('Обновление с 2.2.0 не перезапустилось')
+            raise AssertionError(f'Обновление с {old_version} не перезапустилось')
         stop(installed_exe)
-        screenshot(installed_exe, report_path.parent / '19-upgraded-partial-catalog.png', env)
+        if args.same_converter:
+            assert converter == digest(installed / 'fbc/fbc.exe')
+        screenshot(installed_exe, report_path.parent / f'19-upgraded-from-{old_version}-partial-catalog.png', env)
         catalog = editorial.Catalog(data / 'editorial.sqlite3')
         assert catalog.documents() == [legacy], 'Промежуточные страницы были изменены при запуске'
         candidates = catalog.candidates()
@@ -85,7 +94,7 @@ def main():
         assert catalog.documents() == [legacy], 'Проверить сейчас сбросило прогресс'
         report.update(success=True, restored_candidates=len(candidates), preserved_next_page=2,
                       history_preserved=True, check_now_preserves_progress=True)
-        print('PASS: 2.2.0 →', __version__, 'сохраняет 20 книг, страницу продолжения и историю; кандидаты сразу доступны', flush=True)
+        print(f'PASS: {old_version} → {__version__} сохраняет 20 книг, страницу продолжения и историю; кандидаты сразу доступны', flush=True)
     except Exception as e:
         report['error'] = str(e)
         raise

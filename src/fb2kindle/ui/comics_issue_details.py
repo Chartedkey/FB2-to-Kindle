@@ -87,9 +87,9 @@ class IssueDetails(QDialog):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         entry = self.card.entry
         form.addRow(bold("Файл"))
-        form.addRow("Имя", _plain(entry.path.name))
+        form.addRow("Имя", _plain(entry.path.name or self.card.title))
         form.addRow("Путь", _plain(Path(self.card.source.root) / entry.path))
-        form.addRow("Формат", _plain("CBZ"))
+        form.addRow("Формат", _plain("Папка страниц" if entry.format == "pages" else entry.format.upper()))
         if entry.size is not None:
             form.addRow("Размер", _plain(f"{entry.size:,}".replace(",", " ") + " байт"))
         if not entry.available:

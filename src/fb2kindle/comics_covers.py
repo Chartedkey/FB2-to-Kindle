@@ -21,7 +21,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader
 
 from . import comics_locations
-from .comics_catalog import NUMBERS, Entry, _is_link
+from .comics_catalog import ARCHIVE_SUFFIXES, IMAGE_SUFFIXES, NUMBERS, Entry, _is_link
 from .comics_index import Source
 
 ALGORITHM_VERSION = 1
@@ -45,7 +45,6 @@ CACHE_PRUNE_BATCH = 64
 RETRY_NS = 3600 * 10**9
 
 END_RECORD = struct.Struct("<4s4H2LH")
-IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 NAME_WORDS = re.compile(r"[\W_]+")
 COVER_NAMES = {"cover", "front", "frontcover", "обложка", "лицеваяобложка"}
 SERVICE_NAMES = {"back", "backcover", "rear", "rearcover", "logo", "logos", "advert",
@@ -74,6 +73,8 @@ class Request:
     @property
     def key(self) -> str:
         value = f"{ALGORITHM_VERSION}:{self.entry.id}:{self.entry.size}:{self.entry.modified_ns}"
+        if self.entry.format != "cbz":
+            value += f":{self.entry.format}"
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -157,7 +158,7 @@ def _open_local_file(source: Source, relative: Path):
 
 def _open_local_archive(request: Request):
     entry = request.entry
-    if not entry.available or entry.path.suffix.lower() != ".cbz":
+    if not entry.available or entry.path.suffix.lower() not in ARCHIVE_SUFFIXES:
         raise CoverUnavailable("Archive is unavailable")
     stream = _open_local_file(request.source, entry.path)
     try:
@@ -337,6 +338,31 @@ MEMBER_ERRORS = (CoverUnavailable, zipfile.BadZipFile, RuntimeError, NotImplemen
 ARCHIVE_ERRORS = (*MEMBER_ERRORS, ValueError, struct.error)
 
 
+def is_image_zip(request: Request) -> bool | None:
+    try:
+        stream = _open_local_archive(request)
+    except ARCHIVE_ERRORS:
+        return None
+    try:
+        with stream:
+            fingerprint = _fingerprint(os.fstat(stream.fileno()))
+            _check_directory(stream, request.entry.size)
+            with zipfile.ZipFile(stream, "r") as archive:
+                names = [name for item in archive.infolist() if (name := _member_name(item))]
+            if fingerprint != _fingerprint(os.fstat(stream.fileno())):
+                return None
+        with _open_local_archive(request) as current:
+            if fingerprint != _fingerprint(os.fstat(current.fileno())):
+                return None
+        return (any(name.lower().endswith(IMAGE_SUFFIXES) and not _service_page(name) for name in names)
+                and not any(name.lower().endswith((".fb2", ".epub")) for name in names))
+    except OSError:
+        return None
+    except ARCHIVE_ERRORS:
+        return False
+
+
+
 def extract(stream, length: int, cancelled: Event) -> QImage:
     """Read only bounded metadata and candidate images from a read-only stream."""
     try:
@@ -446,17 +472,26 @@ class CoverCache:
         try:
             if cancelled.is_set():
                 return unavailable
-            with _open_local_archive(request) as stream:
-                info = os.fstat(stream.fileno())
-                image = extract(stream, info.st_size, cancelled)
-                if _fingerprint(info) != _fingerprint(os.fstat(stream.fileno())):
-                    return unavailable
+            if request.entry.format == "pages":
+                from .comics_pages import folder_thumbnail
+                image = folder_thumbnail(request, cancelled)
+                info = None
+            else:
+                with _open_local_archive(request) as stream:
+                    info = os.fstat(stream.fileno())
+                    if request.entry.format == "cbr":
+                        from .comics_pages import rar_thumbnail
+                        image = rar_thumbnail(stream, info.st_size, cancelled)
+                    else:
+                        image = extract(stream, info.st_size, cancelled)
+                    if _fingerprint(info) != _fingerprint(os.fstat(stream.fileno())):
+                        return unavailable
             if cancelled.is_set():
                 return unavailable
             if image.isNull():
                 if not _same_source(request.source):
                     return unavailable
-            else:
+            elif info is not None:
                 # The original FD can remain valid after replacement of the path.
                 # Reopen without reading payload and compare the current file.
                 with _open_local_archive(request) as current:
