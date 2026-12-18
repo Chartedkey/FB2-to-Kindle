@@ -154,8 +154,9 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         tab.add.click()
         wait_for(lambda: not tab.jobs)
         assert core.Settings.load().comics_root == str(root), tab.message.text()
-        wait_for(lambda: tab.grid.visualRect(tab.model.card_index(4)).isValid())
+        assert [card.title for card in tab.model.entries] == [root.name]
         capture(win, "13-comics-catalog.png")
+        click_card(tab, 0)
         click_card(tab, 0)
         click_card(tab, 0)
         assert tab.folder == Path("Атлас неба", "Том 1")
@@ -187,6 +188,8 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         assert (win.s.output_format, win.s.workers) == ("azw8", 2)
         tab = win.comics_tab
         wait_for(lambda: not tab.jobs)
+        assert [card.title for card in tab.model.entries] == [root.name]
+        click_card(tab, 0)
         assert [item.title for item in tab.model.entries] == [
             "Атлас неба", "Город фонарей", "Дальний берег", "Летний выпуск 2", "Летний выпуск 10",
         ]
@@ -246,11 +249,14 @@ def test_slow_source_does_not_block_window_or_another_source(app, tmp_path, monk
         assert tab.jobs
         win.tabs.setCurrentIndex(0)
         tab.choose_folder()
-        wait_for(lambda: any(card.title == "Новый" for card in tab.model.entries))
+        wait_for(lambda: any(card.title == replacement.name and card.detail == "1 выпуск"
+                             for card in tab.model.entries))
         assert not finished.is_set()
         release.set()
         assert finished.wait(timeout=2)
         wait_for(lambda: not tab.jobs)
+        row = next(i for i, card in enumerate(tab.model.entries) if card.title == replacement.name)
+        tab._open(tab.model.card_index(row))
         assert [entry.title for entry in tab.model.entries] == ["Новый"]
     finally:
         release.set()
@@ -912,14 +918,19 @@ def test_source_manager_and_combined_catalog(app, tmp_path, monkeypatch):
         capture(dialog, "14-comics-sources.png")
         dialog.close()
         cards = tab.model.entries
-        assert [card.title for card in cards[:2]] == ["Избранное", "Избранное"]
-        assert [card.caption for card in cards[:2]] == ["Графические романы", "Манга"]
-        assert [card.title for card in cards[2:]] == ["Восток 2", "Восток 10", "Север 2", "Север 10"]
-        wait_for(lambda: tab.grid.visualRect(tab.model.card_index(5)).isValid())
+        assert [card.title for card in cards] == ["Графические романы", "Манга"]
+        assert all(card.entry.is_folder and card.detail == "3 выпуска" for card in cards)
         capture(win, "15-comics-unified.png")
         click_card(tab, 1)
+        assert [card.title for card in tab.model.entries] == ["Избранное", "Восток 2", "Восток 10"]
+        click_card(tab, 0)
         assert tab.source_id == second_id and [card.title for card in tab.model.entries] == ["Восток"]
         tab.back.click()
+        assert tab.source_id == second_id and tab.folder == comics_catalog.ROOT
+        tab.back.click()
+        assert tab.source_id is None
+        click_card(tab, 0)
+        assert [card.title for card in tab.model.entries] == ["Избранное", "Север 2", "Север 10"]
         click_card(tab, 0)
         assert tab.source_id == first_id and [card.title for card in tab.model.entries] == ["Север"]
         tab.breadcrumbs.linkActivated.emit("0")
@@ -941,7 +952,7 @@ def test_source_manager_and_combined_catalog(app, tmp_path, monkeypatch):
         wait_for(lambda: not tab.jobs)
         assert "Недоступен" in dialog.table.item(0, 4).text()
         assert dialog.table.item(1, 3).text() == "4"
-        assert any(card.title == "Восток 11" for card in tab.model.entries)
+        assert next(card.detail for card in tab.model.entries if card.source.id == second_id) == "4 выпуска"
         assert all(card.entry.availability is Availability.LAST_KNOWN for card in tab.model.entries
                    if card.source.id == first_id)
         moved.rename(first)

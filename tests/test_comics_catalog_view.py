@@ -106,6 +106,45 @@ def ready(tab):
             and tab.metadata.timer.interval() == 60_000 and not tab.metadata.pending)
 
 
+def test_added_source_stays_a_single_folder_alongside_existing_sources(app, tmp_path, monkeypatch):
+    blame, fables = tmp_path / "BLAME!", tmp_path / "Fables"
+    seed_issue(blame, "Том 01", None, 0)
+    seed_issue(fables, "Fables 10", None, 1)
+    seed_issue(fables, "Fables 2", None, 2)
+    seed_issue(fables / "Дополнения", "История", None, 3)
+    index = comics_index.ComicsIndex(core.data_dir() / "comics.sqlite3")
+    index.initialize("", Event())
+    saved = index.refresh(index.add(str(blame), Event()).source, Event())
+
+    win = MainWindow()
+    try:
+        win.show()
+        win.tabs.setCurrentIndex(4)
+        tab = win.comics_tab
+        wait_for_events(lambda: tab.loaded and len(tab.model.entries) == 1)
+        assert tab.model.entries[0].entry.id == saved.source.id
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(fables))
+        tab.add.click()
+        wait_for_events(lambda: len(tab.model.entries) == 2 and ready(tab))
+        assert [card.title for card in tab.model.entries] == ["BLAME!", "Fables"]
+        assert all(card.entry.is_folder and tab.covers.pixmap(row)
+                   for row, card in enumerate(tab.model.entries))
+        assert tab.summary.text() == "2 коллекции · 4 выпуска"
+        capture(win, "32-comics-source-folders.png")
+
+        click_card(tab, find_card(tab, "Fables"))
+        assert [card.title for card in tab.model.entries] == ["Дополнения", "Fables 2", "Fables 10"]
+        click_card(tab, find_card(tab, "Дополнения"))
+        assert [card.title for card in tab.model.entries] == ["История"]
+        tab.breadcrumbs.linkActivated.emit("1")
+        assert tab.folder == ROOT and tab.source_id is not None
+        tab.back.click()
+        click_card(tab, find_card(tab, "BLAME!"))
+        assert tab.model.entries[0].entry.id == saved.catalog.folders[ROOT][0].id
+    finally:
+        win.close()
+
+
 def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, monkeypatch):
     books = tmp_path / "Графические романы"
     manga = tmp_path / "Манга"
@@ -135,12 +174,11 @@ def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, m
         current_root = manga
         tab.add.click()
         wait_for_events(lambda: len(tab.snapshots) == 2 and ready(tab))
-        assert tab.summary.text() == "5 коллекций · 8 выпусков"
-        assert set(tab.model.sections.values()) == {"Коллекции", "Отдельные произведения"}
-        assert [card.caption for card in tab.model.entries if card.title == "Избранное"] == [
-            "Графические романы", "Манга"]
+        assert tab.summary.text() == "2 коллекции · 8 выпусков"
+        assert tab.model.sections == {}
+        assert [card.title for card in tab.model.entries] == ["Графические романы", "Манга"]
         assert sum(tab.model.card_index(row).data(COVER_ROLE) is not None
-                   for row in range(len(tab.model.entries))) == 6
+                   for row in range(len(tab.model.entries))) == 2
         capture(win, "24-comics-view-tile.png")
 
         with monkeypatch.context() as patch:
@@ -158,7 +196,7 @@ def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, m
             tab.list_mode.click()
             assert tab.grid.viewMode() == QListView.ViewMode.ListMode
             assert tab.list_mode.isChecked() and [card.entry.id for card in tab.model.entries] == ids
-            wait_for_events(lambda: tab.grid.visualRect(tab.model.card_index(2)).width() > TILE_SIZE.width())
+            wait_for_events(lambda: tab.grid.visualRect(tab.model.card_index(1)).width() > TILE_SIZE.width())
             capture(win, "25-comics-view-list.png")
             tab.tiles.click()
             assert tab.grid.viewMode() == QListView.ViewMode.IconMode
@@ -166,11 +204,14 @@ def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, m
             wait_for_events(lambda: ready(tab))
             assert calls == []
 
-        click_card(tab, find_card(tab, "Избранное", "Манга"))
+        click_card(tab, find_card(tab, "Манга"))
+        assert set(tab.model.sections.values()) == {"Коллекции", "Отдельные произведения"}
+        click_card(tab, find_card(tab, "Избранное"))
         wait_for_events(lambda: tab.model.card_index(0).data(COVER_ROLE) is not None)
         assert tab.model.sections == {} and "Манга" in tab.breadcrumbs.text()
         capture(win, "26-comics-view-nested.png")
         tab.breadcrumbs.linkActivated.emit("0")
+        click_card(tab, find_card(tab, "Графические романы"))
         click_card(tab, find_card(tab, "Северный ветер"))
         assert tab.folder == Path("Северный ветер")
         assert tab.summary.text() == "1 коллекция · 3 выпуска"
@@ -207,7 +248,9 @@ def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, m
         moved = books.rename(tmp_path / "Отключённый диск")
         tab.refresh.click()
         wait_for_events(lambda: ready(tab))
+        tab.breadcrumbs.linkActivated.emit("0")
         assert "по сохранённым данным" in tab.summary.text() and "7 выпусков" in tab.summary.text()
+        click_card(tab, find_card(tab, "Графические романы"))
         index = tab.model.card_index(find_card(tab, "Северный ветер"))
         assert index.data(AVAILABILITY_ROLE) == "Источник недоступен"
         assert index.data(DETAILS_ROLE) == "2 выпуска · RU"
@@ -237,6 +280,7 @@ def test_large_catalog_keeps_geometry_and_scroll_on_updates(app, tmp_path):
     tab.resize(1180, 730)
     snapshot = synthetic_source(tmp_path)
     tab.snapshots[snapshot.source.id] = snapshot
+    tab.source_id = snapshot.source.id
     tick = Event()
     try:
         tab.show()
@@ -311,6 +355,7 @@ def check_scale(factor, path):
 
         snap = synthetic_source(path, jobs=8)
         tab.snapshots[snap.source.id] = snap
+        tab.source_id = snap.source.id
         tab.resize(1280, 760)
         tab._show_folder()
         app.processEvents()

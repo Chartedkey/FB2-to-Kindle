@@ -127,10 +127,13 @@ class Catalog:
         return path.parents
 
 
+def natural_title_key(title: str):
+    parts = NUMBERS.split(title.casefold())
+    return tuple(int(part) if index % 2 else part for index, part in enumerate(parts))
+
+
 def sort_key(entry: Entry):
-    parts = NUMBERS.split(entry.title.casefold())
-    natural = tuple(int(part) if index % 2 else part for index, part in enumerate(parts))
-    return not entry.is_folder, natural, entry.path.name
+    return not entry.is_folder, natural_title_key(entry.title), entry.path.name
 
 
 def _is_link(info: os.stat_result) -> bool:

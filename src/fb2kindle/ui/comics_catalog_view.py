@@ -47,6 +47,8 @@ class Card:
 
     @property
     def title(self):
+        if self.entry.is_folder and self.entry.path == comics_catalog.ROOT:
+            return self.source.name
         fallback = self.entry.title or Path(self.source.root).name
         if self.catalog and not self.entry.is_folder:
             return self.catalog.metadata_titles.get(self.entry.id, fallback)
