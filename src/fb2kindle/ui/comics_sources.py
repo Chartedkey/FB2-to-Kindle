@@ -35,7 +35,11 @@ class SourcesDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(("Название", "Путь", "Тип", "Файлов CBZ", "Состояние", "Последняя проверка"))
+        self.table.setStyleSheet("""
+            QTableWidget { background: #FFFFFF; border: 1px solid #E1E5EA; gridline-color: #E5E5E5;
+                           selection-background-color: #E3EFFB; selection-color: #1B1B1B; }
+        """)
+        self.table.setHorizontalHeaderLabels(("Название", "Путь", "Тип", "Выпусков", "Состояние", "Последняя проверка"))
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import ntpath
 import os
 import re
 import stat
@@ -76,14 +75,17 @@ def _directory_entries(source: Source, path: Path):
     else:
         covers._check_local_path(source, path)
     if os.name == "nt":
+        unc = comics_locations.windows_unc_path(source.volume_path)
         if path == ROOT:
-            local = Path(source.root)
+            local = Path(unc or source.root)
             info = local.stat()
         else:
             local, info = covers._windows_local_path(source, path)
         expected = str(PureWindowsPath(source.volume_path, *path.parts))
-        final = comics_locations._windows_volume_path(local)
-        if not stat.S_ISDIR(info.st_mode) or ntpath.normcase(final) != ntpath.normcase(expected):
+        final = comics_locations._windows_volume_path(local, network=bool(unc))
+        if (not stat.S_ISDIR(info.st_mode) or not final or
+                comics_locations.windows_source_path(final, bool(unc))
+                != comics_locations.windows_source_path(expected, bool(unc))):
             raise covers.CoverUnavailable("Redirected cover directory")
         with os.scandir(final) as listing:
             yield listing

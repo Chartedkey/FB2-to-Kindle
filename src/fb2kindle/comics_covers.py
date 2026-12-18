@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import ntpath
 import os
 import re
 import stat
@@ -99,7 +98,7 @@ def _check_local_path(source: Source, relative: Path):
 
 
 def _windows_local_path(source: Source, relative: Path):
-    path = Path(source.root)
+    path = Path(comics_locations.windows_unc_path(source.volume_path) or source.root)
     for part in relative.parts:
         path /= part
         info = path.lstat()
@@ -146,9 +145,12 @@ def _open_local_file(source: Source, relative: Path):
         if os.name == "nt":
             import msvcrt
 
-            actual = comics_locations.windows_handle_path(msvcrt.get_osfhandle(stream.fileno()))
+            network = bool(comics_locations.windows_unc_path(source.volume_path))
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            actual = comics_locations.windows_handle_path(handle, network=network)
             expected = str(PureWindowsPath(source.volume_path, *relative.parts))
-            if not actual or ntpath.normcase(actual) != ntpath.normcase(expected):
+            if (not actual or comics_locations.windows_source_path(actual, network)
+                    != comics_locations.windows_source_path(expected, network)):
                 raise CoverUnavailable("Opened file is outside the verified source")
         return stream
     except BaseException:

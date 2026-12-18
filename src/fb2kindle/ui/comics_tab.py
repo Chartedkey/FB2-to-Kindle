@@ -146,7 +146,7 @@ class ComicsTab(QWidget):
                       muted("Исходные файлы останутся на своих местах.")):
             label.setWordWrap(True)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
+            empty_layout.addWidget(label)
         empty_layout.addStretch()
         layout.addWidget(self.empty, 1)
         self._show_folder()

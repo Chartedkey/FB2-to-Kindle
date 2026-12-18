@@ -271,8 +271,10 @@ class ComicsIndex:
     def add(self, folder: str, cancelled: Event) -> Snapshot | None:
         root = os.path.abspath(folder)
         location, state = self._probe(root)
+        if state == "offline":
+            raise SourceError("Папка недоступна. Проверьте, открывается ли она в Проводнике.")
         if state != "verified":
-            raise SourceError("Не удалось подтвердить папку и её носитель.")
+            raise SourceError("Система не вернула идентификатор папки или её носителя.")
         unbound = self._unbound_paths(None, active_only=False)
         with self._connection(write=True) as db:
             self._check_overlap(db, None, root, location, unbound, active_only=False)
@@ -410,7 +412,8 @@ class ComicsIndex:
         catalog = Catalog()
         if state == "verified":
             try:
-                catalog = comics_catalog.scan(Path(source.root), cancelled)
+                root = comics_locations.windows_unc_path(source.volume_path) or source.root
+                catalog = comics_catalog.scan(Path(root), cancelled)
                 self._filter_image_zips(replace(source, verification=state), catalog, cancelled)
             except (OSError, ValueError):
                 catalog = Catalog(inaccessible={ROOT})
