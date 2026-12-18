@@ -100,7 +100,9 @@ class FolderCoverDialog(QDialog):
         self.save.setEnabled(False)
         self.preview.setText("Выберите выпуск или изображение")
         for issue in self.pages[page]:
-            item = QListWidgetItem(issue.path.relative_to(self.card.entry.path).with_suffix("").as_posix())
+            relative = issue.path.relative_to(self.card.entry.path)
+            label = relative.with_suffix("").as_posix() if relative.name else Path(self.card.source.root).name
+            item = QListWidgetItem(label)
             item.setToolTip(item.text())
             self.list.addItem(item)
         self.page_number.setText(str(page + 1) if self.pages[page] else "Нет выпусков")

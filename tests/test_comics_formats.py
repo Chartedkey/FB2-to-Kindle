@@ -58,7 +58,7 @@ def test_mixed_formats_keep_hierarchy_and_show_real_covers(app, tmp_path, monkey
         assert [card.entry.format for card in tab.model.entries] == ["zip", "cbr", "cbz"]
         assert [color(tab.covers.pixmap(i).toImage()) for i in range(3)] == ["red", "lime", "blue"]
         capture(win, "30-comics-formats-chapters.png")
-        tab.breadcrumbs.linkActivated.emit("0")
+        tab.breadcrumbs.linkActivated.emit("1")
         click_card(tab, 1)
         wait_for_events(lambda: tab.covers.pixmap(0) is not None)
         assert tab.model.entries[0].title == "Том 01"

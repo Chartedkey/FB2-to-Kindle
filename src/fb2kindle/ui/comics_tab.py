@@ -372,15 +372,19 @@ class ComicsTab(QWidget):
             self._show_folder()
 
     def _go_back(self):
-        self.folder = self.folder.parent
         if self.folder == comics_catalog.ROOT:
             self.source_id = None
+        else:
+            self.folder = self.folder.parent
         self._show_folder()
 
     def _follow_breadcrumb(self, depth: str):
-        self.folder = Path(*self.folder.parts[:int(depth)])
-        if self.folder == comics_catalog.ROOT:
+        level = int(depth)
+        if level == 0:
             self.source_id = None
+            self.folder = comics_catalog.ROOT
+        else:
+            self.folder = Path(*self.folder.parts[:level - 1])
         self._show_folder()
 
     def _show_folder(self):
@@ -398,20 +402,18 @@ class ComicsTab(QWidget):
                 self.folder = self.folder.parent
             children = snapshot.catalog.folders.get(self.folder, [])
             cards = [Card(entry, snapshot.source, catalog=snapshot.catalog) for entry in children]
-            parts = list(self.folder.parts)
-            if parts:
-                parts[0] = f"{snapshot.source.name} · {parts[0]}"
+            parts = [snapshot.source.name, *self.folder.parts]
         else:
             names = Counter(item.source.name.casefold() for item in active)
             cards = []
             for item in active:
-                caption = item.source.name
-                if names[caption.casefold()] > 1:
-                    caption = item.source.root
-                for entry in item.catalog.folders.get(comics_catalog.ROOT, []):
-                    cards.append(Card(entry, item.source, caption if len(active) > 1 else "", item.catalog))
-            cards.sort(key=lambda item: (comics_catalog.sort_key(item.entry), item.source.name.casefold(),
-                                        item.source.root))
+                source = item.source
+                available = source.verification == "verified" and source.scan_result in ("complete", "partial")
+                entry = comics_catalog.Entry(comics_catalog.ROOT, True, id=source.id,
+                                             availability=Availability.PRESENT if available else Availability.LAST_KNOWN)
+                caption = source.root if names[source.name.casefold()] > 1 else ""
+                cards.append(Card(entry, source, caption, item.catalog))
+            cards.sort(key=lambda card: (comics_catalog.natural_title_key(card.title), card.source.root))
             parts = []
         self.covers.reset(cards, self._disabling_sources())
         self.model.replace(cards)

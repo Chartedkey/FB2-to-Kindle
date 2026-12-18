@@ -334,9 +334,10 @@ def load_window(win, root, monkeypatch):
     win.show()
     win.tabs.setCurrentIndex(4)
     tab = win.comics_tab
-    wait_for(lambda: tab.loaded)
+    wait_for_events(lambda: tab.loaded)
     tab.add.click()
-    wait_for(lambda: not tab.jobs)
+    wait_for_events(lambda: not tab.jobs and len(tab.model.entries) == 1)
+    click_card(tab, 0)
     return tab
 
 
