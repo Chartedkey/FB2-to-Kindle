@@ -70,7 +70,7 @@ jobs:
       - name: Конвертер fb2cng (официальная сборка)
         shell: pwsh
         run: |
-          if ($env:VERSION -eq "2.5.0") {
+          if ($env:VERSION.StartsWith("2.5.")) {
             python tools/get_fbc.py fbc windows v2.1.1
           } else {
             python tools/get_fbc.py fbc windows
@@ -85,7 +85,7 @@ jobs:
           QT_QPA_FONTDIR: C:\Windows\Fonts
 
       - name: Интернет — Википедия и GitHub
-        continue-on-error: ${{ env.VERSION != '2.5.0' }}
+        continue-on-error: ${{ !startsWith(env.VERSION, '2.5.') }}
         run: python -m pytest -v -s tests/test_network.py
 
       - name: Сборка exe
@@ -166,7 +166,7 @@ jobs:
           retention-days: 30
 
       - name: Настоящее обновление с 2.1.0, возврат и сохранность истории
-        if: github.event_name == 'workflow_dispatch' || env.VERSION == '2.5.0'
+        if: github.event_name == 'workflow_dispatch' || startsWith(env.VERSION, '2.5.')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -182,18 +182,24 @@ jobs:
           python tools/check_windows_catalog_upgrade.py --old-zip "previous-release/FB2-Kindle-2.2.0-windows.zip" --new-zip "release/FB2-Kindle-$env:VERSION-windows.zip" --work-dir "$env:RUNNER_TEMP/FB2-catalog-upgrade-check" --report "screenshots/catalog-upgrade-report.json"
           if ($LASTEXITCODE -ne 0) { throw "Прогресс каталога не пережил обновление с 2.2.0" }
 
-      - name: Обновление с 2.4.1 и сохранность конвертера
-        if: env.VERSION == '2.5.0'
+      - name: Обновление с 2.4.1 и предыдущей 2.5.x, сохранность конвертера
+        if: startsWith(env.VERSION, '2.5.')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           QT_QPA_PLATFORM: offscreen
           QT_QPA_FONTDIR: C:\\Windows\\Fonts
         run: |
-          gh release download v2.4.1 --repo Chartedkey/FB2-to-Kindle --pattern "FB2-Kindle-2.4.1-windows.zip" --dir previous-release
-          if ($LASTEXITCODE -ne 0) { throw "Не удалось скачать выпуск 2.4.1" }
-          python tools/check_windows_catalog_upgrade.py --old-zip "previous-release/FB2-Kindle-2.4.1-windows.zip" --new-zip "release/FB2-Kindle-$env:VERSION-windows.zip" --work-dir "$env:RUNNER_TEMP/FB2-241-upgrade-check" --report "screenshots/upgrade-2.4.1-report.json" --old-version 2.4.1 --same-converter
-          if ($LASTEXITCODE -ne 0) { throw "Обновление с 2.4.1 не прошло" }
+          $versions = @("2.4.1")
+          $version = [version]$env:VERSION
+          if ($version.Build -gt 0) { $versions += "2.5.$($version.Build - 1)" }
+          foreach ($previous in $versions) {
+            $archive = "FB2-Kindle-$previous-windows.zip"
+            gh release download "v$previous" --repo Chartedkey/FB2-to-Kindle --pattern $archive --dir previous-release
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось скачать выпуск $previous" }
+            python tools/check_windows_catalog_upgrade.py --old-zip "previous-release/$archive" --new-zip "release/FB2-Kindle-$env:VERSION-windows.zip" --work-dir "$env:RUNNER_TEMP/FB2-$previous-upgrade-check" --report "screenshots/upgrade-$previous-report.json" --old-version $previous --same-converter
+            if ($LASTEXITCODE -ne 0) { throw "Обновление с $previous не прошло" }
+          }
 
       - uses: actions/upload-artifact@v4
         if: always()
