@@ -7,6 +7,7 @@ import ntpath
 import os
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 
@@ -31,24 +32,85 @@ def path_key(path: str) -> str:
 
 
 def overlaps(first: str, second: str) -> bool:
-    # GUID paths always use Windows semantics, including in mocked checks on Linux.
-    parse = PureWindowsPath if VOLUME_PATH.match(first) and VOLUME_PATH.match(second) else PurePath
+    windows_paths = all(VOLUME_PATH.match(path) or windows_unc_path(path) for path in (first, second))
+    parse = PureWindowsPath if windows_paths else PurePath
     left, right = parse(first), parse(second)
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
 def _windows_location(path: Path, resolved: str) -> Location:
+    if windows_unc_path(resolved):
+        return _windows_network_location(path, resolved)
     try:
         volume_path = _windows_volume_path(path)
     except OSError:
         volume_path = ""
     if not VOLUME_PATH.match(volume_path):
-        return Location(resolved, "", "")
+        return _windows_network_location(path, resolved) if os.name == "nt" else Location(resolved, "", "")
     volume_path = ntpath.normcase(ntpath.normpath(volume_path))
     return Location(resolved, volume_path, volume_path)
 
 
-def _windows_volume_path(path: Path) -> str:
+def windows_unc_path(path: str) -> str:
+    if path.lower().startswith("\\\\?\\unc\\"):
+        path = "\\\\" + path[8:]
+    if not path.startswith("\\\\") or path.startswith(("\\\\?\\", "\\\\.\\")):
+        return ""
+    drive = PureWindowsPath(path).drive
+    share = drive[2:].split("\\")
+    if len(share) != 2 or not all(share):
+        return ""
+    return ntpath.normpath(path).rstrip("\\")
+
+
+def _windows_network_location(path: Path, resolved: str) -> Location:
+    try:
+        with _windows_directory_handle(path, read_attributes=True) as handle:
+            unc = windows_unc_path(windows_handle_path(handle, network=True))
+            if unc:
+                serial, file_id = _windows_file_id(handle)
+                if serial and file_id:
+                    key = ntpath.normcase(unc)
+                    return Location(key, unc, f"smb:{serial:x}:{file_id:x}:{key}")
+    except OSError:
+        pass
+    return Location(resolved, "", "")
+
+
+def _windows_file_id(handle: int) -> tuple[int, int]:
+    from ctypes import wintypes
+
+    class FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume", ctypes.c_uint64), ("file_id", ctypes.c_ubyte * 16)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    extended = kernel.GetFileInformationByHandleEx
+    extended.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    extended.restype = wintypes.BOOL
+    info = FileIdInfo()
+    if extended(handle, 18, ctypes.byref(info), ctypes.sizeof(info)):  # FileIdInfo
+        file_id = int.from_bytes(bytes(info.file_id), "little")
+        if info.volume and file_id:
+            return info.volume, file_id
+
+    # Older SMB servers may only provide BY_HANDLE_FILE_INFORMATION.
+    basic = kernel.GetFileInformationByHandle
+    basic.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    basic.restype = wintypes.BOOL
+    # Attributes, three FILETIMEs, volume serial, size, links and file index.
+    fields = (wintypes.DWORD * 13)()
+    if not basic(handle, ctypes.byref(fields)):
+        return 0, 0
+    return fields[7], (fields[11] << 32) | fields[12]
+
+
+def _windows_volume_path(path: Path, *, network: bool = False) -> str:
+    with _windows_directory_handle(path) as handle:
+        return windows_handle_path(handle, network=network)
+
+
+@contextmanager
+def _windows_directory_handle(path: Path, *, read_attributes: bool = False):
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -61,11 +123,12 @@ def _windows_volume_path(path: Path) -> str:
     close.restype = wintypes.BOOL
 
     # Open only the directory, sharing writes and deletes so it doesn't block other apps.
-    handle = open_directory(_windows_extended_path(path), 0, 7, None, 3, 0x02000000, None)
+    access = 0x80 if read_attributes else 0  # FILE_READ_ATTRIBUTES
+    handle = open_directory(_windows_extended_path(path), access, 7, None, 3, 0x02000000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return windows_handle_path(handle)
+        yield handle
     finally:
         close(handle)
 
@@ -106,19 +169,24 @@ def windows_open_readonly(path: Path):
         raise
 
 
-def windows_handle_path(handle: int) -> str:
-    """Return the normalized GUID path of an open Windows handle."""
+def windows_handle_path(handle: int, *, network: bool = False) -> str:
+    """Return the normalized path of an open Windows handle."""
     from ctypes import wintypes
 
     final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
     final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     final_path.restype = wintypes.DWORD
-    size = final_path(handle, None, 0, 1)  # VOLUME_NAME_GUID
+    flags = 0 if network else 1  # VOLUME_NAME_DOS or VOLUME_NAME_GUID
+    size = final_path(handle, None, 0, flags)
     if not size:
         return ""
     buffer = ctypes.create_unicode_buffer(size)
-    written = final_path(handle, buffer, size, 1)
+    written = final_path(handle, buffer, size, flags)
     return buffer.value if 0 < written < size else ""
+
+
+def windows_source_path(actual: str, network: bool) -> str:
+    return ntpath.normcase(windows_unc_path(actual) if network else actual)
 
 
 def locate(root: str) -> Location:

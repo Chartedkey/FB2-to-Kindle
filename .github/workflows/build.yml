@@ -26,6 +26,29 @@ jobs:
       - name: Зависимости
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Каталог на сетевом диске Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP "ComicsSmb"
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          Start-Service LanmanServer
+          $name = "FB2KindleComicsTest"
+          $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          New-SmbShare -Name $name -Path $folder -FullAccess $account | Out-Null
+          try {
+            $env:COMICS_TEST_SMB_ROOT = "\\$env:COMPUTERNAME\$name"
+            $env:COMICS_TEST_SMB_DRIVE = "Y:\"
+            net use Y: $env:COMICS_TEST_SMB_ROOT /persistent:no
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось подключить тестовый SMB-диск" }
+            python -m pytest -q tests/test_comics_smb.py
+            if ($LASTEXITCODE -ne 0) { throw "Проверка каталога на SMB-диске не пройдена" }
+          } finally {
+            if (Test-Path Y:\) { net use Y: /delete /y }
+            Remove-SmbShare -Name $name -Force
+          }
+
       - name: Поддержка RAR для Windows
         shell: pwsh
         run: |

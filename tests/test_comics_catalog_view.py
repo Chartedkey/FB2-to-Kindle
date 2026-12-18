@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QApplication, QFileDialog, QListView, QMenu
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QListView, QMenu
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb2kindle import comics_catalog, comics_covers, comics_index, core
@@ -299,11 +299,19 @@ def test_scales_and_resizes_without_clipping_catalog_controls(factor, tmp_path):
 def check_scale(factor, path):
     app = QApplication([])
     tab = ComicsTab(core.Settings())
-    snap = synthetic_source(path, jobs=8)
-    tab.snapshots[snap.source.id] = snap
     try:
-        tab.resize(1280, 760)
         tab.show()
+        for width, height in ((1280, 760), (700, 560)):
+            tab.resize(width, height)
+            app.processEvents()
+            assert tab.empty.isVisible()
+            for label in tab.empty.findChildren(QLabel):
+                assert label.height() >= label.heightForWidth(label.width())
+                assert label.width() == tab.empty.layout().contentsRect().width()
+
+        snap = synthetic_source(path, jobs=8)
+        tab.snapshots[snap.source.id] = snap
+        tab.resize(1280, 760)
         tab._show_folder()
         app.processEvents()
         assert abs(tab.devicePixelRatioF() - factor) < 0.02
