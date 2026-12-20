@@ -11,7 +11,9 @@ from . import comics_catalog as catalog, comics_covers as covers
 
 RAR4 = b"Rar!\x1a\x07\x00"
 RAR5 = b"Rar!\x1a\x07\x01\x00"
-RAR_READ_LIMIT = 64 * covers.MIB
+# Reserve half the read budget for extraction, even if the RAR directory
+# can't be enumerated to the end.
+RAR_PASS_BYTES = 32 * covers.MIB
 RAR_DECLARED_LIMIT = 1024 * covers.MIB
 
 
@@ -71,7 +73,7 @@ class _RarStream:
     def __init__(self, stream, cancelled):
         self.stream = stream
         self.cancelled = cancelled
-        self.remaining = RAR_READ_LIMIT
+        self.remaining = RAR_PASS_BYTES
 
     def readinto(self, buffer):
         if self.cancelled.is_set() or self.remaining <= 0:
@@ -110,7 +112,11 @@ def rar_thumbnail(stream, length, cancelled):
     if not 8 <= length <= covers.MAX_ARCHIVE_BYTES:
         return QImage()
     signature = stream.read(8)
-    if not (signature.startswith(RAR4) or signature == RAR5):
+    if signature.startswith(RAR4):
+        format_name = "rar"
+    elif signature == RAR5:
+        format_name = "rar5"
+    else:
         return QImage()
     try:
         reader = _rar_reader()
@@ -118,19 +124,19 @@ def rar_thumbnail(stream, length, cancelled):
         return QImage()
     from libarchive.exception import ArchiveError
 
-    bounded = _RarStream(stream, cancelled)
     stream.seek(0)
+    bounded = _RarStream(stream, cancelled)
     candidates = []
     total = 0
     try:
-        with reader(bounded, format_name="all", filter_name="none") as archive:
+        with reader(bounded, format_name=format_name, filter_name="none") as archive:
             for index, item in enumerate(archive):
-                if cancelled.is_set() or index >= covers.MAX_MEMBERS or not bounded.remaining:
-                    return QImage()
+                if cancelled.is_set() or index >= covers.MAX_MEMBERS:
+                    break
                 size = item.size or 0
                 total += max(size, 0)
                 if total > RAR_DECLARED_LIMIT:
-                    return QImage()
+                    break
                 name = item.pathname
                 if (item.isreg and isinstance(name, str) and 0 < len(name) <= 1024
                         and 0 < size <= covers.MAX_IMAGE_BYTES and catalog.page_file(name)
@@ -138,24 +144,34 @@ def rar_thumbnail(stream, length, cancelled):
                                     for part in name.replace("\\", "/").split("/"))
                         and not covers._service_page(name)):
                     candidates.append((not covers._named_cover(name), covers._natural_name(name), index))
-        selected = {candidate[2]: priority for priority, candidate in enumerate(sorted(candidates)[:covers.MAX_ATTEMPTS])}
-        if not selected or cancelled.is_set():
-            return QImage()
-        stream.seek(0)
-        best = len(selected)
-        result = QImage()
-        budget = covers.MAX_JOB_BYTES
-        with reader(bounded, format_name="all", filter_name="none") as archive:
+    except (ArchiveError, ValueError, UnicodeError):
+        # A solid RAR4 can expose a decodable first file before libarchive
+        # encounters a dependent member. Keep the candidates already seen.
+        pass
+
+    selected = {candidate[2]: priority for priority, candidate in enumerate(sorted(candidates)[:covers.MAX_ATTEMPTS])}
+    if not selected or cancelled.is_set():
+        return QImage()
+    stream.seek(0)
+    bounded = _RarStream(stream, cancelled)
+    last_candidate = max(selected)
+    best = len(selected)
+    result = QImage()
+    budget = covers.MAX_JOB_BYTES
+    try:
+        with reader(bounded, format_name=format_name, filter_name="none") as archive:
             for index, item in enumerate(archive):
-                if cancelled.is_set() or index > max(selected) or not bounded.remaining:
+                if cancelled.is_set() or index > last_candidate:
                     break
                 priority = selected.get(index, best)
                 if priority >= best or not item.size or item.size > budget:
                     continue
                 data = bytearray()
                 for block in item.get_blocks(block_size=65536):
-                    if cancelled.is_set() or len(data) + len(block) > min(item.size, budget):
+                    if cancelled.is_set():
                         return QImage()
+                    if len(data) + len(block) > min(item.size, budget):
+                        return result
                     data.extend(block)
                 budget -= len(data)
                 if len(data) == item.size:
@@ -164,6 +180,6 @@ def rar_thumbnail(stream, length, cancelled):
                         best, result = priority, image
                         if best == 0:
                             break
-        return result
     except (ArchiveError, ValueError, UnicodeError):
-        return QImage()
+        pass
+    return QImage() if cancelled.is_set() else result

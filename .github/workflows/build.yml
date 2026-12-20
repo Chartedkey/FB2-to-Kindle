@@ -108,6 +108,8 @@ jobs:
           $p = Start-Process -FilePath "dist/FB2 Kindle/FB2 Kindle.exe" -ArgumentList "--screenshot", "`"$shot`"" -PassThru
           if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "exe не завершился" }
           if (-not (Test-Path $shot)) { throw "exe не запустился" }
+          python tools/check_windows_comics_cover.py "dist/FB2 Kindle/FB2 Kindle.exe" "screenshots/33-comics-solid-rar-cover.png"
+          if ($LASTEXITCODE -ne 0) { throw "EXE не извлёк обложку CBR" }
           "{0:N1} МБ" -f ((Get-ChildItem -Recurse "dist/FB2 Kindle" | Measure-Object Length -Sum).Sum / 1MB)
 
       - name: Проверка обновления изнутри программы

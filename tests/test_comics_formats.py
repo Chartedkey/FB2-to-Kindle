@@ -2,6 +2,7 @@ import sys
 import sqlite3
 import struct
 import zlib
+from shutil import copyfile
 from pathlib import Path
 from threading import Event
 
@@ -11,6 +12,8 @@ from fb2kindle.comics_catalog import ROOT
 from fb2kindle.ui.main_window import MainWindow
 from test_comics import app, capture, click_card, wait_for_events
 from test_comics_covers import archive, color, load_window, picture
+
+SOLID_RAR4 = Path(__file__).with_name("data") / "solid-rar4.cbr"
 
 
 def rar(path, entries):
@@ -25,6 +28,34 @@ def rar(path, entries):
                               0, 20, 0x30, len(name), 0o100644) + name
         raw += header(0x74, 0x8000, payload) + data
     path.write_bytes(raw + header(0x7B))
+
+
+def test_solid_rar4_extracts_cover_despite_legacy_cached_miss(app, tmp_path):
+    root = tmp_path / "Collection"
+    root.mkdir()
+    issue = root / "Volume 1.cbr"
+    copyfile(SOLID_RAR4, issue)
+    original = issue.read_bytes()
+    index = comics_index.ComicsIndex(tmp_path / "comics.sqlite3")
+    index.initialize("", Event())
+    snapshot = index.refresh(index.add(str(root), Event()).source, Event())
+    entry, = snapshot.catalog.folders[ROOT]
+    request = covers.Request(snapshot.source, entry)
+    cache = covers.CoverCache(tmp_path / "covers")
+    cache.path.mkdir()
+    (cache.path / (request.key + ".miss")).touch()
+
+    assert color(cache.load(request, Event()).image) == "red"
+    assert issue.read_bytes() == original
+
+
+def test_rar_directory_read_limit_leaves_budget_for_cover(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(comics_pages, "RAR_PASS_BYTES", 16 * 1024)
+    path = tmp_path / "Large.cbr"
+    rar(path, [("001.png", picture("red")), ("notes.txt", b" " * 65536), ("cover.png", picture("blue"))])
+    with path.open("rb") as stream:
+        image = comics_pages.rar_thumbnail(stream, path.stat().st_size, Event())
+    assert color(image) == "red"
 
 
 def test_mixed_formats_keep_hierarchy_and_show_real_covers(app, tmp_path, monkeypatch):
