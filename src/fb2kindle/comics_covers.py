@@ -454,7 +454,10 @@ class CoverCache:
     def _load(self, request: Request, cancelled: Event, retry_since: int) -> CoverResult:
         key = request.key
         thumbnail = self.path / (key + ".png")
-        miss = self.path / (key + ".miss")
+        # Discard earlier CBR failures while keeping successful images and
+        # the offline folder-cover references to them.
+        miss_key = hashlib.sha256(f"rar-miss:2:{key}".encode()).hexdigest() if request.entry.format == "cbr" else key
+        miss = self.path / (miss_key + ".miss")
         unavailable = CoverResult(QImage())
         if cancelled.is_set():
             return unavailable
