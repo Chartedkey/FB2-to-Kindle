@@ -12,8 +12,7 @@ from fb2kindle import comics_covers as covers, comics_folder_covers as folders, 
 from fb2kindle.comics_catalog import ROOT
 from fb2kindle.ui.comics_folder_cover_dialog import FolderCoverDialog
 from fb2kindle.ui.comics_tab import COVER_ROLE, Card
-from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for
+from test_comics import ComicsWindow, app, capture, click_card, wait_for
 from test_comics_covers import archive, color, illustrated_cover, load_window, picture
 
 
@@ -252,7 +251,7 @@ def test_folder_cover_picker_and_catalog(app, tmp_path, monkeypatch):
             [("1.png", illustrated_cover("Тихая орбита", ("#252B53", "#495482", "#98C9D1")))])
     external = tmp_path / "Обложка.png"
     external.write_bytes(picture("red"))
-    win = MainWindow()
+    win = ComicsWindow()
     dialog = None
     try:
         tab = load_window(win, root, monkeypatch)
@@ -316,7 +315,7 @@ def test_picker_paginates_without_loading_unselected_covers(library, monkeypatch
     snapshot = index.refresh(source, Event())
 
     entry = request(snapshot).entry
-    win = MainWindow()
+    win = ComicsWindow()
     loader = win.comics_tab.covers
     dialog = FolderCoverDialog(win, loader, Card(entry, snapshot.source, catalog=snapshot.catalog))
     try:

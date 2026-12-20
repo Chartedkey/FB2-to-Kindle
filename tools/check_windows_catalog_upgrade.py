@@ -9,9 +9,26 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from threading import Event
 
 from check_windows_upgrade import extract, digest, running, stop, screenshot, read_entry
-from fb2kindle import core, editorial, reading, __version__
+from fb2kindle import comics_index, core, editorial, reading, __version__
+from fixtures import make_library
+
+
+def verify_conversion(installed, work):
+    source = make_library(work / 'Книги') / 'Азимов Айзек' / 'Я, робот.fb2'
+    before = digest(source)
+    book = core.read_metadata(source)
+    settings = core.Settings(output_dir=str(work / 'Kindle'), output_format='kfx')
+    destination, = core.plan_outputs([book], settings)
+    job = core.Job(book, destination)
+    done = Event()
+    core.Converter([job], settings, installed / 'fbc/fbc.exe', lambda _: None, done.set).start()
+    assert done.wait(90), 'Конвертация не завершилась'
+    assert job.status == 'done', (job.message, job.details)
+    assert destination.suffix == '.kfx' and destination.stat().st_size > 1000
+    assert digest(source) == before
 
 
 def main():
@@ -20,6 +37,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--old-version', default='2.2.0')
     parser.add_argument('--same-converter', action='store_true')
+    parser.add_argument('--from-comics-tab', action='store_true')
     args = parser.parse_args()
     if os.name != 'nt':
         raise SystemExit('Требуется Windows')
@@ -45,8 +63,19 @@ def main():
         appdata.mkdir(); temp.mkdir()
         env = {**os.environ, 'APPDATA': str(appdata), 'TEMP': str(temp), 'TMP': str(temp), 'QT_QPA_PLATFORM': 'offscreen'}
         os.environ['APPDATA'] = str(appdata)
-        core.Settings(wiki_enabled=False, last_tab=2).save()
         data = core.data_dir()
+        settings = core.Settings(wiki_enabled=False, last_tab=2)
+        if args.from_comics_tab:
+            collection = work / 'Комиксы'
+            collection.mkdir()
+            comics_path = data / 'comics.sqlite3'
+            index = comics_index.ComicsIndex(comics_path)
+            index.initialize('', Event())
+            source = index.add(str(collection), Event()).source
+            index.refresh(source, Event())
+            settings.last_tab = 4
+            settings.comics_root = str(collection)
+        settings.save()
         history = reading.ReadingStore()
         entry = reading.Entry('Сохранённая запись', 'Автор', status='read', rating=5)
         history.save(entry)
@@ -65,6 +94,8 @@ def main():
                 db.execute('INSERT INTO state VALUES (?,?)', (key, json.dumps(value)))
         db.close()
         screenshot(installed_exe, report_path.parent / f'18-old-{old_version}-partial-catalog.png', env)
+        if args.from_comics_tab:
+            comics_before = digest(comics_path)
         before_history = read_entry(history.path, entry.key)
         result = subprocess.run([str(installed_exe), '--apply-update', str(args.new_zip.resolve())], env=env,
                                 cwd=installed, timeout=90)
@@ -84,6 +115,12 @@ def main():
         if args.same_converter:
             assert converter == digest(installed / 'fbc/fbc.exe')
         screenshot(installed_exe, report_path.parent / f'19-upgraded-from-{old_version}-partial-catalog.png', env)
+        if args.from_comics_tab:
+            assert digest(comics_path) == comics_before
+            assert core.Settings.load().comics_root == str(collection)
+            verify_conversion(installed, work)
+            report.update(comics_data_preserved=True, bundled_kfx_conversion=True)
+            print('PASS: индекс комиксов сохранён, установленный конвертер создал KFX', flush=True)
         catalog = editorial.Catalog(data / 'editorial.sqlite3')
         assert catalog.documents() == [legacy], 'Промежуточные страницы были изменены при запуске'
         candidates = catalog.candidates()

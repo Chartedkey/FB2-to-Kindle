@@ -15,8 +15,7 @@ from fb2kindle.comics_catalog import ROOT
 from fb2kindle.comics_folder_covers import UserCovers
 from fb2kindle.comics_metadata_store import BATCH_SIZE, MetadataStore
 from fb2kindle.ui.comics_issue_details import IssueDetails
-from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, wait_for, wait_for_events
+from test_comics import ComicsWindow, app, capture, wait_for, wait_for_events
 from test_comics_covers import archive, load_window, picture
 
 
@@ -308,7 +307,7 @@ def test_ui_displays_embedded_title_and_plain_details(app, tmp_path, monkeypatch
                                         Writer="Анна Рощина", LanguageISO="rus", Year="2024",
                                         PageCount="25", Summary="&lt;b&gt;Рисованный путевой дневник&lt;/b&gt;"))])
     archive(root / "02 - Без метаданных.cbz", [("1.png", picture("blue"))])
-    win = MainWindow()
+    win = ComicsWindow()
     dialog = None
     try:
         tab = load_window(win, root, monkeypatch)
@@ -386,7 +385,7 @@ def test_background_metadata_shares_two_slots_and_reaches_nested_issues(app, tmp
 
     monkeypatch.setattr(covers.CoverCache, "load", track(original_cover))
     monkeypatch.setattr(metadata, "read", track(original_metadata))
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for_events(lambda: peak == 2)

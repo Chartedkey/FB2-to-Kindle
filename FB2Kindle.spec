@@ -1,10 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Сборка: python -m PyInstaller --noconfirm FB2Kindle.spec  →  dist/FB2 Kindle/FB2 Kindle.exe
 
-import os
-from importlib.metadata import distribution
-from pathlib import Path
-
 EXCLUDES = [
     "tkinter", "unittest", "pydoc", "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtSql",
     "PySide6.QtTest", "PySide6.QtXml", "PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets", "PySide6.QtPdf",
@@ -13,22 +9,10 @@ EXCLUDES = [
     "PySide6.Qt3DCore", "PySide6.QtBluetooth", "PySide6.QtPositioning", "PySide6.QtSerialPort",
 ]
 
-archives = []
-archive_data = []
-runtime = os.environ.get("ARCHIVE_RUNTIME")
-if runtime:
-    root = Path(runtime)
-    archives = [(str(path), "archive-runtime") for path in (root / "bin").glob("*.dll")]
-    archive_data = [(str(path), f"archive-licenses/{path.parent.name}") for path in root.glob("share/*/copyright")]
-    for path in distribution("libarchive-c").files or ():
-        if path.name.startswith("LICENSE") and ".dist-info" in str(path):
-            archive_data.append((str(distribution("libarchive-c").locate_file(path)), "archive-licenses"))
-
 a = Analysis(
     ["run.pyw"],
     pathex=["src"],
-    datas=[("assets", "assets"), *archive_data],
-    binaries=archives,
+    datas=[("assets", "assets")],
     excludes=EXCLUDES,
     noarchive=False,
 )

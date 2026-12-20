@@ -21,6 +21,27 @@ from fb2kindle.ui.main_window import MainWindow, create_app
 SHOTS = Path(__file__).resolve().parents[1] / "screenshots"
 
 
+class ComicsWindow(MainWindow):
+    """Host the detached comics widget for its own UI regression tests."""
+
+    def __init__(self, settings=None):
+        settings = settings or core.Settings.load()
+        restore_comics = settings.last_tab == 4
+        super().__init__(settings)
+        self.comics_tab = comics_tab.ComicsTab(self.s)
+        tab_index = self.tabs.addTab(self.comics_tab, "Комиксы и манга")
+        self.tabs.currentChanged.connect(
+            lambda index: self.comics_tab.ensure_loaded() if index == tab_index else None
+        )
+        if restore_comics:
+            self.tabs.setCurrentIndex(tab_index)
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted():
+            self.comics_tab.shutdown()
+
+
 def test_scan_preserves_structure_and_sorts_names(tmp_path, monkeypatch):
     root = tmp_path / "Комиксы"
     series = root / "Серия 10" / "Том 2"
@@ -142,7 +163,7 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
     (folder / "Выпуск 2.cbz").touch()
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(root))
     core.Settings(output_format="azw8", workers=2).save()
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         win.show()
         win.tabs.setCurrentIndex(4)
@@ -181,7 +202,7 @@ def test_tab_navigation_refresh_and_restart(app, tmp_path, monkeypatch):
         return scan(path, cancelled)
 
     monkeypatch.setattr(comics_catalog, "scan", track_scan)
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         assert win.tabs.currentIndex() == 4
         assert win.s.comics_root == str(root)
@@ -237,7 +258,7 @@ def test_slow_source_does_not_block_window_or_another_source(app, tmp_path, monk
 
     monkeypatch.setattr(comics_catalog, "scan", slow_scan)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(replacement))
-    win = MainWindow(core.Settings(comics_root=str(root)))
+    win = ComicsWindow(core.Settings(comics_root=str(root)))
     try:
         win.tabs.setCurrentIndex(4)
         wait_for(started.is_set)
@@ -263,18 +284,26 @@ def test_slow_source_does_not_block_window_or_another_source(app, tmp_path, monk
         win.close()
 
 
-def test_module_failure_leaves_converter_available(app, monkeypatch):
+def test_legacy_comics_tab_selection_opens_converter_without_touching_data(app, monkeypatch, tmp_path):
     def unavailable(*_args):
-        raise RuntimeError("Module unavailable")
+        pytest.fail("The removed tab must not be initialized")
 
     monkeypatch.setattr(comics_tab, "ComicsTab", unavailable)
+    index = core.data_dir() / "comics.sqlite3"
+    index.write_bytes(b"existing comics index")
+    root = str(tmp_path / "Collection")
+    core.Settings(last_tab=4, comics_root=root, output_format="azw8", workers=2).save()
     win = MainWindow()
     try:
-        assert win.comics_tab is None
+        assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
+            "Конвертация", "Библиотека", "Моё чтение", "Полная библиотека",
+        ]
         assert win.tabs.currentWidget() is win.convert_tab
-        assert "Каталог комиксов недоступен" in win.tabs.widget(4).text()
+        assert (win.s.output_format, win.s.workers) == ("azw8", 2)
     finally:
         win.close()
+    assert index.read_bytes() == b"existing comics index"
+    assert (core.Settings.load().last_tab, core.Settings.load().comics_root) == (0, root)
 
 
 @pytest.fixture
@@ -560,7 +589,7 @@ def test_bad_index_is_preserved_and_converter_remains_available(app, tmp_path, u
     root = str(tmp_path / "Коллекция")
     config = core.Settings(comics_root=root, output_format="azw8", workers=2)
     config.save()
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         win.tabs.setCurrentIndex(4)
         wait_for(lambda: not win.comics_tab.jobs)
@@ -893,7 +922,7 @@ def test_source_manager_and_combined_catalog(app, tmp_path, monkeypatch):
         (root / f"{issue} 10.cbz").touch()
     folders = iter((first, second))
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(next(folders)))
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         win.show()
         win.tabs.setCurrentIndex(4)
