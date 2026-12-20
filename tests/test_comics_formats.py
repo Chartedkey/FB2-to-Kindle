@@ -9,8 +9,7 @@ from threading import Event
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb2kindle import comics_covers as covers, comics_index, comics_pages, core
 from fb2kindle.comics_catalog import ROOT
-from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for_events
+from test_comics import ComicsWindow, app, capture, click_card, wait_for_events
 from test_comics_covers import archive, color, load_window, picture
 
 SOLID_RAR4 = Path(__file__).with_name("data") / "solid-rar4.cbr"
@@ -72,7 +71,7 @@ def test_mixed_formats_keep_hierarchy_and_show_real_covers(app, tmp_path, monkey
     (pages / "000_cover.png").write_bytes(picture("lime"))
     (pages / "004-005.png").write_bytes(picture("red"))
 
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for_events(lambda: len(tab.model.entries) == 2 and
@@ -138,7 +137,7 @@ def test_connecting_page_folder_directly_shows_one_volume(app, tmp_path, monkeyp
     root.mkdir()
     (root / "2.png").write_bytes(picture("blue"))
     (root / "10.png").write_bytes(picture("red"))
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for_events(lambda: tab.covers.pixmap(0) is not None)

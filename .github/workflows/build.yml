@@ -49,7 +49,7 @@ jobs:
             Remove-SmbShare -Name $name -Force
           }
 
-      - name: Поддержка RAR для Windows
+      - name: Библиотека RAR для тестов каталога
         shell: pwsh
         run: |
           $installed = Join-Path $env:RUNNER_TEMP "archive-runtime"
@@ -59,7 +59,6 @@ jobs:
           $dll = Get-ChildItem (Join-Path $root "bin") -File | Where-Object { $_.Name -in "archive.dll", "libarchive.dll" } | Select-Object -First 1
           if (-not $dll) { throw "DLL libarchive отсутствует" }
           "LIBARCHIVE=$($dll.FullName)" >> $env:GITHUB_ENV
-          "ARCHIVE_RUNTIME=$root" >> $env:GITHUB_ENV
 
       - name: Версия приложения
         shell: pwsh
@@ -99,8 +98,6 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           QT_QPA_FONTDIR: C:\Windows\Fonts
         run: |
-          $rar = "dist/FB2 Kindle/_internal/archive-runtime"
-          if (-not ((Test-Path "$rar/archive.dll") -or (Test-Path "$rar/libarchive.dll"))) { throw "В сборке нет DLL libarchive" }
           Copy-Item -Recurse fbc "dist/FB2 Kindle/fbc"
           Copy-Item assets/fb2cng-LICENSE.txt "dist/FB2 Kindle/fbc/LICENSE.txt"
           New-Item -ItemType Directory -Force screenshots | Out-Null
@@ -108,8 +105,6 @@ jobs:
           $p = Start-Process -FilePath "dist/FB2 Kindle/FB2 Kindle.exe" -ArgumentList "--screenshot", "`"$shot`"" -PassThru
           if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "exe не завершился" }
           if (-not (Test-Path $shot)) { throw "exe не запустился" }
-          python tools/check_windows_comics_cover.py "dist/FB2 Kindle/FB2 Kindle.exe" "screenshots/33-comics-solid-rar-cover.png"
-          if ($LASTEXITCODE -ne 0) { throw "EXE не извлёк обложку CBR" }
           "{0:N1} МБ" -f ((Get-ChildItem -Recurse "dist/FB2 Kindle" | Measure-Object Length -Sum).Sum / 1MB)
 
       - name: Проверка обновления изнутри программы
@@ -199,7 +194,9 @@ jobs:
             $archive = "FB2-Kindle-$previous-windows.zip"
             gh release download "v$previous" --repo Chartedkey/FB2-to-Kindle --pattern $archive --dir previous-release
             if ($LASTEXITCODE -ne 0) { throw "Не удалось скачать выпуск $previous" }
-            python tools/check_windows_catalog_upgrade.py --old-zip "previous-release/$archive" --new-zip "release/FB2-Kindle-$env:VERSION-windows.zip" --work-dir "$env:RUNNER_TEMP/FB2-$previous-upgrade-check" --report "screenshots/upgrade-$previous-report.json" --old-version $previous --same-converter
+            $extra = @()
+            if ($previous -eq "2.5.3") { $extra += "--from-comics-tab" }
+            python tools/check_windows_catalog_upgrade.py --old-zip "previous-release/$archive" --new-zip "release/FB2-Kindle-$env:VERSION-windows.zip" --work-dir "$env:RUNNER_TEMP/FB2-$previous-upgrade-check" --report "screenshots/upgrade-$previous-report.json" --old-version $previous --same-converter @extra
             if ($LASTEXITCODE -ne 0) { throw "Обновление с $previous не прошло" }
           }
 

@@ -19,8 +19,7 @@ from fb2kindle.comics_catalog import ROOT, Availability
 from fb2kindle.comics_metadata_store import MetadataStore
 from fb2kindle.ui import comics_cover_loader
 from fb2kindle.ui.comics_tab import COVER_ROLE
-from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for, wait_for_events
+from test_comics import ComicsWindow, app, capture, click_card, wait_for, wait_for_events
 
 
 def picture(color="red", format="PNG", size=(400, 600)):
@@ -360,7 +359,7 @@ def test_real_covers_are_displayed_and_cached(app, tmp_path, monkeypatch):
         archive(root / (name + ".cbz"), members)
     (root / "Без обложки.cbz").write_bytes(b"damaged")
     (root / "Серии").mkdir()
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for(lambda: sum(tab.model.index(i, 0).data(COVER_ROLE) is not None
@@ -415,7 +414,7 @@ def test_loader_bounds_threads_prioritizes_paint_and_discards_old_folder(app, tm
         return covers.CoverResult(image)
 
     monkeypatch.setattr(covers.CoverCache, "load", slow_load)
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for(lambda: len(started) == 2)
@@ -455,7 +454,7 @@ def test_cover_loader_retries_expired_miss_in_same_view(app, tmp_path, monkeypat
 
     monkeypatch.setattr(comics_cover_loader, "time_ns", lambda: now)
     monkeypatch.setattr(covers.CoverCache, "load", load)
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         loader = tab.covers
@@ -500,7 +499,7 @@ def test_loader_prefetches_offscreen_covers_without_keeping_their_pixmaps(app, t
         return covers.CoverResult(image)
 
     monkeypatch.setattr(covers.CoverCache, "load", load)
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         tab = load_window(win, root, monkeypatch)
         wait_for(lambda: requested == titles and not tab.covers.pending)

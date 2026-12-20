@@ -16,8 +16,7 @@ from fb2kindle.comics_index import Snapshot, Source
 from fb2kindle.comics_metadata_store import MetadataStore
 from fb2kindle.ui.comics_catalog_view import AVAILABILITY_ROLE, COVER_ROLE, DETAILS_ROLE, SECTION_ROLE, TILE_SIZE
 from fb2kindle.ui.comics_tab import ComicsTab
-from fb2kindle.ui.main_window import MainWindow
-from test_comics import app, capture, click_card, wait_for_events
+from test_comics import ComicsWindow, app, capture, click_card, wait_for_events
 from test_comics_covers import archive, illustrated_cover
 from test_comics_metadata import xml
 
@@ -116,7 +115,7 @@ def test_added_source_stays_a_single_folder_alongside_existing_sources(app, tmp_
     index.initialize("", Event())
     saved = index.refresh(index.add(str(blame), Event()).source, Event())
 
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         win.show()
         win.tabs.setCurrentIndex(4)
@@ -157,7 +156,7 @@ def test_catalog_views_sections_sources_and_offline_screenshots(app, tmp_path, m
     seed_issue(manga / "Избранное", "01", "Письма из Ито", 4, LanguageISO="jpn", Number="4")
     seed_issue(manga / "Белый прилив", "01", "Белый прилив", 2, LanguageISO="ja")
     seed_issue(manga, "01 - Дальний берег", "Дальний берег", 2, LanguageISO="ja", Number="15")
-    win = MainWindow()
+    win = ComicsWindow()
     try:
         win.resize(1320, 940)
         win.show()
