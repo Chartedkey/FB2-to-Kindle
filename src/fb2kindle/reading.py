@@ -8,7 +8,7 @@ import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -119,6 +119,41 @@ def previous_periods(today: date) -> list[tuple[str, int, int | None]]:
              today.year if q > 1 else today.year - 1, q - 1 if q > 1 else 4)]
 
 
+class ImportPreviewChanged(ValueError):
+    pass
+
+
+def plan_livelib_import(books: list[Entry], history: list[Entry]) -> list[tuple[Entry, str]]:
+    by_key = {entry.key: entry for entry in history}
+    by_ref: dict[str, set[str]] = {}
+    for entry in history:
+        for ref in entry.refs:
+            by_ref.setdefault(ref, set()).add(entry.key)
+
+    plan = []
+    seen = set()
+    for book in books:
+        matches = {book.key} & by_key.keys()
+        for ref in book.refs:
+            matches.update(by_ref.get(ref, ()))
+        if len(matches) > 1:
+            plan.append((book, "conflict"))
+            continue
+        key = next(iter(matches), book.key)
+        existing = by_key.get(key)
+        if key in seen:
+            plan.append((book, "duplicate"))
+        elif existing is None:
+            plan.append((book, "new"))
+        elif existing.status == "read":
+            plan.append((book, "already"))
+        else:
+            entry = replace(existing, status="read", refs=list(dict.fromkeys(existing.refs + book.refs)))
+            plan.append((entry, "update"))
+        seen.add(key)
+    return plan
+
+
 class ReadingStore:
     def __init__(self, path: Path | None = None):
         self.path = path or core.data_dir() / "reading.sqlite3"
@@ -150,7 +185,11 @@ class ReadingStore:
 
     def all(self) -> list[Entry]:
         with self.connect() as db:
-            return [Entry(**json.loads(row[0])) for row in db.execute("SELECT payload FROM entries ORDER BY rowid DESC")]
+            return self._all(db)
+
+    @staticmethod
+    def _all(db) -> list[Entry]:
+        return [Entry(**json.loads(row[0])) for row in db.execute("SELECT payload FROM entries ORDER BY rowid DESC")]
 
     def get(self, key: str) -> Entry | None:
         with self.connect() as db:
@@ -169,10 +208,25 @@ class ReadingStore:
             db.execute("INSERT OR REPLACE INTO entries VALUES (?,?)", (entry.key, json.dumps(asdict(entry), ensure_ascii=False)))
 
     def save_many(self, entries: list[Entry]):
+        with self.connect() as db:
+            self._save_many(db, entries)
+
+    @staticmethod
+    def _save_many(db, entries: list[Entry]):
         for entry in entries:
             validate(entry)
+        db.executemany("INSERT OR REPLACE INTO entries VALUES (?,?)", [(e.key, json.dumps(asdict(e), ensure_ascii=False)) for e in entries])
+
+    def import_livelib(self, books: list[Entry], preview: list[tuple[Entry, str]]) -> tuple[int, int]:
         with self.connect() as db:
-            db.executemany("INSERT OR REPLACE INTO entries VALUES (?,?)", [(e.key, json.dumps(asdict(e), ensure_ascii=False)) for e in entries])
+            # Проверка совпадений и запись используют один снимок. Другой
+            # экземпляр приложения не может записать изменения между ними.
+            db.execute("BEGIN IMMEDIATE")
+            plan = plan_livelib_import(books, self._all(db))
+            if plan != preview:
+                raise ImportPreviewChanged("История изменилась. Проверьте обновлённый список.")
+            self._save_many(db, [entry for entry, action in plan if action in ("new", "update")])
+        return sum(action == "new" for _, action in plan), sum(action == "update" for _, action in plan)
 
     def remove(self, key: str):
         with self.connect() as db:
