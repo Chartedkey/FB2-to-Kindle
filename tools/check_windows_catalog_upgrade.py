@@ -118,9 +118,12 @@ def main():
         if args.from_comics_tab:
             assert digest(comics_path) == comics_before
             assert core.Settings.load().comics_root == str(collection)
+            report["comics_data_preserved"] = True
+            print('PASS: индекс комиксов сохранён', flush=True)
+        if args.same_converter or args.from_comics_tab:
             verify_conversion(installed, work)
-            report.update(comics_data_preserved=True, bundled_kfx_conversion=True)
-            print('PASS: индекс комиксов сохранён, установленный конвертер создал KFX', flush=True)
+            report["bundled_kfx_conversion"] = True
+            print('PASS: установленный конвертер создал KFX', flush=True)
         catalog = editorial.Catalog(data / 'editorial.sqlite3')
         assert catalog.documents() == [legacy], 'Промежуточные страницы были изменены при запуске'
         candidates = catalog.candidates()

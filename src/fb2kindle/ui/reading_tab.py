@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from .. import core, editorial, library, reading, recommendations
 from ..reading_covers import CoverLoader
 from .common import bold as base_bold, button, card, muted, ui_call, cover_placeholder, rounded
+from .livelib_import_dialog import LiveLibImportDialog
 from .reading_dialogs import BulkDialog, EntryDialog, PreferencesDialog, plain, setup_dialog
 
 
@@ -49,6 +50,7 @@ class ReadingTab(QWidget):
         self.undo_entry = None
         self.undo_key = ""
         self.worker = None
+        self.import_dialog = None
         self.cancel = threading.Event()
         self.closing = False
         self.cover_loader = CoverLoader(self)
@@ -282,6 +284,7 @@ class ReadingTab(QWidget):
             lay.addWidget(muted("Здесь появятся ваши прочитанные книги. Ранее прочитанное можно добавить без точной даты."))
         row = QHBoxLayout()
         row.addWidget(button("Добавить ранее прочитанное…", slot=self.bulk))
+        row.addWidget(button("Импорт из LiveLib…", slot=self.import_from_livelib))
         row.addWidget(button("Статистика и итоги", slot=lambda: self.go("stats")))
         row.addStretch(1)
         lay.addLayout(row)
@@ -313,6 +316,8 @@ class ReadingTab(QWidget):
         header.addWidget(bold(reading.STATUSES[self.view], 15))
         header.addStretch(1)
         header.addWidget(button("Ранее прочитанное…", slot=self.bulk))
+        if self.view == "read":
+            header.addWidget(button("Импорт из LiveLib…", slot=self.import_from_livelib))
         lay.addLayout(header)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Поиск по названию или автору")
@@ -408,6 +413,27 @@ class ReadingTab(QWidget):
             self.btn_undo.setEnabled(False)
             self.changed()
             self.main.notify(f"Отмечено ранее прочитанных книг: {len(selected)}")
+
+    def import_from_livelib(self):
+        if self.worker and self.worker.is_alive():
+            self.main.notify("Идёт загрузка рекомендаций LiveLib. Дождитесь окончания или поставьте её на паузу.")
+            return
+        dialog = LiveLibImportDialog(self.store, self)
+        self.import_dialog = dialog
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            added, updated = dialog.import_counts
+        finally:
+            self.import_dialog = None
+            dialog.deleteLater()
+        if not accepted or self.closing:
+            return
+        if added or updated:
+            self.undo_key = ""
+            self.btn_undo.setEnabled(False)
+            self.go("read")
+            self.changed()
+        self.main.notify(f"LiveLib. Добавлено: {added}. Отмечено прочитанными: {updated}.")
 
     def build_stats(self, lay):
         line = QHBoxLayout()
@@ -721,7 +747,7 @@ class ReadingTab(QWidget):
         self.refresh()
 
     def network_tick(self):
-        if self.closing or self.catalog is None or (self.worker and self.worker.is_alive()):
+        if self.closing or self.import_dialog is not None or self.catalog is None or (self.worker and self.worker.is_alive()):
             return
         if self.catalog.state("retry_after", 0) > time.time():
             return
@@ -754,6 +780,8 @@ class ReadingTab(QWidget):
     def shutdown(self):
         self.closing = True
         self.cancel.set()
+        if self.import_dialog is not None:
+            self.import_dialog.reject()
         self.network_timer.stop()
         self.cover_loader.shutdown()
 

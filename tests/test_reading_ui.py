@@ -1,18 +1,19 @@
 import sys
 import time
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import make_library
-from fb2kindle import core, reading
+from fb2kindle import core, livelib_import, reading
 from fb2kindle.ui.main_window import MainWindow, create_app
 from fb2kindle.ui.reading_dialogs import EntryDialog
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QPushButton
 
 
 def wait(app, cond, seconds=15):
@@ -75,6 +76,75 @@ def test_library_tracker_recommendations_and_reset(window):
     tracker.undo()
     assert tracker.store.get(entry.key) is None
     assert lib.status == conversion_before
+
+
+def test_livelib_preview_cancel_and_confirm(window, monkeypatch):
+    app, win = window
+    win.tabs.setCurrentIndex(2)
+    tab = win.reading_tab
+    tab.go("read")
+    old = reading.Entry("Сохранена", "Автор", status="read", rating=5, note="Запись")
+    tab.store.save(old)
+    new = reading.Entry("Новая книга", "Автор", status="read", refs=["book:15"])
+
+    def fake_load(link, cancel, progress):
+        progress(2, 2)
+        return [old, new]
+
+    monkeypatch.setattr(livelib_import, "load", fake_load)
+    launch = next(button for button in tab.scroll.widget().findChildren(QPushButton)
+                  if button.text() == "Импорт из LiveLib…")
+
+    def preview(confirm):
+        dialog = tab.import_dialog
+        dialog.link.setText("https://www.livelib.ru/users/123/books/read")
+        dialog.load_button.click()
+        ready = wait(app, lambda: dialog.preview.topLevelItemCount() == 2, seconds=4)
+        before = tab.store.get(new.key)
+        labels = [dialog.preview.topLevelItem(i).text(2) for i in range(2)] if ready else []
+        if confirm and ready:
+            dialog.import_button.click()
+        else:
+            dialog.reject()
+        return ready, before, labels
+
+    def use(confirm):
+        result = []
+        QTimer.singleShot(0, lambda: result.append(preview(confirm)))
+        launch.click()
+        assert result == [(True, None, ["Уже прочитана", "Добавить"])]
+
+    use(False)
+    assert tab.store.all() == [old]
+    use(True)
+    assert tab.store.get(new.key) == new and tab.store.get(old.key) == old
+    assert tab.view == "read"
+
+
+def test_livelib_cancel_during_background_load(window, monkeypatch):
+    app, win = window
+    tab = win.reading_tab
+    started, cancelled = Event(), Event()
+
+    def fake_load(link, cancel, progress):
+        started.set()
+        if cancel.wait(4):
+            cancelled.set()
+        return []
+
+    monkeypatch.setattr(livelib_import, "load", fake_load)
+
+    def close_while_loading():
+        dialog = tab.import_dialog
+        dialog.link.setText("https://www.livelib.ru/users/123/books/read")
+        dialog.load_button.click()
+        wait(app, started.is_set, seconds=4)
+        dialog.reject()
+
+    QTimer.singleShot(0, close_while_loading)
+    tab.import_from_livelib()
+    assert wait(app, cancelled.is_set)
+    assert tab.store.all() == []
 
 
 def test_dialog_precision_and_dark_palette(window):
